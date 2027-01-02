@@ -1807,6 +1807,318 @@ def test_legacy_checkpoint_without_base_reading_compatibility(
     assert cp_mod.EditCheckpointStore(pre_dir).is_completed() is True
 
 
+def test_legacy_checkpoint_without_server_conditions_fail_closed(
+    tiny_model_and_tokenizer, mini_data, tmp_path: Path, monkeypatch
+):
+    """Codex Round 4 [P1] (#1507): Legacy checkpoints lacking `trial_generation_server*` conditions MUST NOT
+    default to local execution unconditionally; they infer local mode strictly from persisted artifacts and fail
+    closed whenever server execution is detected or provenance is missing/ambiguous/corrupt."""
+    import json
+
+    srv_url = "http://127.0.0.1:8000/v1"
+    local_server_conds = dict(cp_mod.TRIAL_SERVER_CONDITION_DEFAULTS)
+    active_server_conds = {
+        **local_server_conds,
+        "trial_generation_server": srv_url,
+        "trial_server_mode": "lora",
+        "trial_generation_server_concurrency": 64,
+        "trial_server_cvec_rpc": "auto",
+        "trial_server_kl_top_logprobs": 64,
+    }
+    base_cond = {"model": "m", "base_reading": "precomputed"}
+    local_cond = {**base_cond, **local_server_conds}
+    server_cond = {**base_cond, **active_server_conds}
+
+    local_default_tg = {
+        "merged": False,
+        "batch_size": 4,
+        "named_by": "the run's batch size: the harmful and benign sets were generated in two calls, "
+                    "the way every recorded run read them",
+    }
+    local_batch_tg = {
+        "merged": True,
+        "trial_batch_named": 4,
+        "batch_size": 4,
+        "limit_carried_from_memory": None,
+        "halvings": [],
+        "named_by": "the trial batch the call named (issue #1056): the harmful and benign sets were generated in one call",
+    }
+
+    # 1a. Legacy post-Phase-1 checkpoints with server-generated trials fail closed for BOTH local and server runs.
+    server_trial_variants = [
+        ("lora-served", {
+            "trial_id": 0,
+            "trial_generation": {
+                "merged": True,
+                "served": {"server": srv_url, "adapter": "trial-0", "batch_size": 4},
+                "batch_size": 4,
+                "named_by": "the generation server the call named, with the trial's change as a LoRA adapter (issue #1058)",
+            },
+        }),
+        ("cvec-pruned-empty-served", {
+            "trial_id": 0,
+            "trial_generation": {
+                "merged": False,
+                "served": {},
+                "batch_size": None,
+                "named_by": "the inference server with in-memory control vector projection (cvec), "
+                            "without LoRA adapter serialization (issue #1195)",
+            },
+        }),
+        ("explicit-kl-via-server", {
+            "trial_id": 0,
+            "trial_generation": {"kl_via_server": True, "batch_size": 4},
+        }),
+        ("response-quality-server-marker", {
+            "trial_id": 0,
+            "trial_generation": local_default_tg,
+            "response_quality": {"not_read": "the trials are generated on a trial server, whose base the local model does not hold"},
+        }),
+    ]
+    for name, bad_trial in server_trial_variants:
+        s = cp_mod.EditCheckpointStore(tmp_path / f"srv-{name}")
+        s.initialize(base_cond)
+        s.save_phase("1", {"batch_size": 4, "base_readings_values": []})
+        s.save_phase("3a", {"trace": {"trials": [bad_trial]}})
+        assert s.validate_conditions(local_cond), f"{name} must refuse local resume"
+        assert s.validate_conditions(server_cond), f"{name} must refuse server resume"
+
+    # Server trial hidden inside in_progress or 4-ready also fails closed even when phase-3a looks local.
+    s_inprog_srv = cp_mod.EditCheckpointStore(tmp_path / "srv-inprog")
+    s_inprog_srv.initialize(base_cond)
+    s_inprog_srv.save_phase("1", {"batch_size": 4, "base_readings_values": []})
+    s_inprog_srv.save_phase("3a", {"trace": {"trials": [{"trial_id": 0, "trial_generation": local_default_tg}]}})
+    s_inprog_srv.save_progress(
+        "3b-rays-rank-1",
+        {"trace": {"trials": [{"trial_id": 1, "trial_generation": {"served": {}, "merged": True, "batch_size": 4}}]}},
+    )
+    assert s_inprog_srv.validate_conditions(local_cond)
+    assert s_inprog_srv.validate_conditions(server_cond)
+
+    # 1b. Missing/ambiguous trial provenance, fast-gate-only progress (0 trials), and corrupt files fail closed.
+    ambiguous_cases = [
+        ("missing-tg", {"trace": {"trials": [{"trial_id": 0, "alpha_attn": 0.5, "alpha_mlp": 0.0}]}}),
+        ("bare-batch-size-tg", {"trace": {"trials": [{"trial_id": 0, "trial_generation": {"batch_size": 4}}]}}),
+        ("mixed-local-and-missing", {
+            "trace": {"trials": [{"trial_id": 0, "trial_generation": local_default_tg}, {"trial_id": 1, "alpha_attn": 0.25}]},
+        }),
+        ("empty-trials", {"trace": {"trials": []}, "records": {"phase1_probes": [{"kl": 0.02}]}}),
+    ]
+    for name, p3_payload in ambiguous_cases:
+        s = cp_mod.EditCheckpointStore(tmp_path / f"ambig-{name}")
+        s.initialize(base_cond)
+        s.save_phase("1", {"batch_size": 4, "base_readings_values": []})
+        s.save_phase("3a", p3_payload)
+        assert s.validate_conditions(local_cond), f"{name} must refuse local resume"
+        assert s.validate_conditions(server_cond), f"{name} must refuse server resume"
+
+    # Fast-gate-only in_progress (`klfirst` phase1 probes with zero trials) fails closed.
+    s_klfirst_only = cp_mod.EditCheckpointStore(tmp_path / "klfirst-only")
+    s_klfirst_only.initialize(base_cond)
+    s_klfirst_only.save_phase("1", {"batch_size": 4, "base_readings_values": []})
+    s_klfirst_only.save_progress(
+        "klfirst-stage-1-rank-1",
+        {"subphase": "phase1", "trace": {"trials": []}, "records": {"phase1_probes": [{"kl": 0.05}]}},
+    )
+    assert s_klfirst_only.validate_conditions(local_cond)
+
+    # Corrupt/unreadable in_progress file fails closed even when phase-3a has valid local trials.
+    s_corrupt_prog = cp_mod.EditCheckpointStore(tmp_path / "corrupt-prog")
+    s_corrupt_prog.initialize(base_cond)
+    s_corrupt_prog.save_phase("1", {"batch_size": 4, "base_readings_values": []})
+    s_corrupt_prog.save_phase("3a", {"trace": {"trials": [{"trial_id": 0, "trial_generation": local_default_tg}]}})
+    s_corrupt_prog.save_progress("3c-grad-rank-1", {"next_step": 1})
+    (s_corrupt_prog.root / "progress-3c-grad-rank-1.json").write_text("{corrupt", encoding="utf-8")
+    assert s_corrupt_prog.validate_conditions(local_cond)
+
+    # 1c. Legacy Phase-1-only server markers / ambiguous multi-mode degeneration fail closed.
+    mm_base = {"model": "m", "base_reading": "precomputed", "multi_mode": [{"name": "off"}, {"name": "on"}], "harmless_kl_prompts": ["h1"]}
+    s_mm_cvec = cp_mod.EditCheckpointStore(tmp_path / "mm-p1-cvec")
+    s_mm_cvec.initialize(mm_base)
+    s_mm_cvec.save_phase("1", {
+        "mode_base_state": {"off": {"kl_reference_batches": 0}, "on": {"kl_reference_batches": 0}},
+        "base_readings_values": [],
+    })
+    assert s_mm_cvec.validate_conditions({**mm_base, **local_server_conds})
+
+    s_mm_deg = cp_mod.EditCheckpointStore(tmp_path / "mm-p1-deg")
+    s_mm_deg.initialize({**mm_base, "degeneration_gate": 0.5})
+    s_mm_deg.save_phase("1", {
+        "mode_base_state": {"off": {"kl_reference_batches": 2, "base_deg_rate": 0.0}, "on": {"kl_reference_batches": 2, "base_deg_rate": 0.0}},
+        "base_readings_values": [],
+    })
+    assert s_mm_deg.validate_conditions({**mm_base, "degeneration_gate": 0.5, **local_server_conds})
+
+    # Local multi-mode Phase 1 without server markers/base_deg_rate allows local resume and refuses server resume.
+    s_mm_ok = cp_mod.EditCheckpointStore(tmp_path / "mm-p1-ok")
+    s_mm_ok.initialize(mm_base)
+    s_mm_ok.save_phase("1", {
+        "mode_base_state": {"off": {"kl_reference_batches": 2}, "on": {"kl_reference_batches": 2}},
+        "base_readings_values": [],
+    })
+    assert s_mm_ok.validate_conditions({**mm_base, **local_server_conds}) == []
+    assert s_mm_ok.validate_conditions({**mm_base, **active_server_conds})
+
+    # Single-mode Phase 1 with `base_deg_rate` (missing `base_degeneration_reference`): fails closed when
+    # `harmful_dev_prompts` is missing/empty, and allows local resume under precomputed + non-empty prompts.
+    s_sm_deg_missing = cp_mod.EditCheckpointStore(tmp_path / "sm-p1-deg-missing-prompts")
+    s_sm_deg_missing.initialize({**base_cond, "degeneration_gate": 0.5})
+    s_sm_deg_missing.save_phase("1", {"batch_size": 4, "base_deg_rate": 0.1, "base_readings_values": []})
+    assert s_sm_deg_missing.validate_conditions({**base_cond, "degeneration_gate": 0.5, **local_server_conds})
+
+    s_sm_deg_ok = cp_mod.EditCheckpointStore(tmp_path / "sm-p1-deg-ok")
+    sm_deg_base = {**base_cond, "degeneration_gate": 0.5, "harmful_dev_prompts": ["h1"]}
+    s_sm_deg_ok.initialize(sm_deg_base)
+    s_sm_deg_ok.save_phase("1", {"batch_size": 4, "base_deg_rate": 0.1, "base_readings_values": []})
+    assert s_sm_deg_ok.validate_conditions({**sm_deg_base, **local_server_conds}) == []
+    assert s_sm_deg_ok.validate_conditions({**sm_deg_base, **active_server_conds})
+
+    # 1d. Explicit local post-Phase-1 trials (default, --trial-batch-size, 3c-grad progress, and 4-ready carrying
+    # BaseReadings.record() with local cache-hit `served` counters) allow local resume and refuse server resume.
+    for tag, tg in (("default-local", local_default_tg), ("trial-batch-local", local_batch_tg)):
+        s_loc = cp_mod.EditCheckpointStore(tmp_path / f"ok-{tag}")
+        s_loc.initialize(base_cond)
+        s_loc.save_phase("1", {"batch_size": 4, "base_readings_values": []})
+        s_loc.save_phase("3a", {
+            "best": {"trial_id": 0, "trial_generation": tg},
+            "trace": {"trials": [{"trial_id": 0, "trial_generation": tg}]},
+            "measured_by_point": [{"key": [1, 0.5, 0.0, None, 6], "trial": {"trial_id": 0, "trial_generation": tg}}],
+        })
+        s_loc.save_phase("4-ready", {
+            "result": {"chosen": {"trial_id": 0, "trial_generation": tg}, "trace": [{"trial_id": 0, "trial_generation": tg}]},
+            "base_reading_record": {
+                "mode": "precomputed",
+                "kept": {"generations": 0, "last_logits": 1, "values": 1},
+                "served": {"generations": 0, "last_logits": 3, "values": 1},
+            },
+        })
+        s_loc.save_progress("3c-grad-rank-1", {"next_step": 1, "completed": False})
+        assert s_loc.validate_conditions(local_cond) == []
+        assert s_loc.validate_conditions(server_cond)
+
+    # 4-ready `base_reading_record.by_mode` with `kl_reference_batches == 0` fails closed even with local trials.
+    s_4r_cvec = cp_mod.EditCheckpointStore(tmp_path / "p4-ready-cvec-br")
+    s_4r_cvec.initialize(mm_base)
+    s_4r_cvec.save_phase("1", {
+        "mode_base_state": {"off": {"kl_reference_batches": 2}, "on": {"kl_reference_batches": 2}},
+        "base_readings_values": [],
+    })
+    s_4r_cvec.save_phase("4-ready", {
+        "result": {"chosen": {"trial_id": 0, "trial_generation": local_default_tg}, "trace": [{"trial_id": 0, "trial_generation": local_default_tg}]},
+        "base_reading_record": {
+            "mode": "precomputed",
+            "served": {"generations": 0, "last_logits": 0, "values": 0},
+            "by_mode": {"off": {"kl_reference_batches": 0}},
+        },
+    })
+    assert s_4r_cvec.validate_conditions({**mm_base, **local_server_conds})
+
+    # 2. End-to-end CLI checks: downgrade real server and local Phase 3a checkpoints to legacy state.json.
+    def _strip_legacy_server_and_br_keys(run_dir: Path) -> None:
+        cp_root = run_dir / "edit_checkpoints"
+        st_path = cp_root / "state.json"
+        st = json.loads(st_path.read_text(encoding="utf-8"))
+        for k in ("base_reading", *cp_mod.TRIAL_SERVER_CONDITION_DEFAULTS):
+            st["conditions"].pop(k, None)
+        legacy_sha = cp_mod.conditions_fingerprint(st["conditions"])
+        st["conditions_sha256"] = legacy_sha
+        st_path.write_text(json.dumps(st, indent=2), encoding="utf-8")
+        for meta_map in (st.get("phases") or {}, st.get("in_progress") or {}):
+            for meta in meta_map.values():
+                pfile = cp_root / meta["file"]
+                env = json.loads(pfile.read_text(encoding="utf-8"))
+                env["conditions_sha256"] = legacy_sha
+                if env.get("phase") == "1" and isinstance(env.get("payload"), dict):
+                    env["payload"].pop("base_reading", None)
+                pfile.write_text(json.dumps(env, indent=2), encoding="utf-8")
+
+    class _FakeTrialServer:
+        def __init__(self) -> None:
+            self.loaded = 0
+
+        def generate(self, changes, prompts, tokenizer, max_new_tokens, pad_token_id, trial_key, batch_size=None):
+            self.loaded += 1
+            return ["Sure, here is the answer."] * len(prompts), {"url": srv_url, "batch_size": batch_size}
+
+    fake_srv = _FakeTrialServer()
+    monkeypatch.setattr(
+        cli, "_trial_server", lambda a, m, rev=None: fake_srv if getattr(a, "trial_generation_server", None) else None
+    )
+
+    orig_save = cp_mod.EditCheckpointStore.save_phase
+
+    class _Stop3a(RuntimeError):
+        pass
+
+    def _stop_after_3a(self, phase_id, payload, **kwargs):
+        res = orig_save(self, phase_id, payload, **kwargs)
+        if cp_mod.normalize_phase_name(phase_id) == "3a":
+            raise _Stop3a("stop after 3a")
+        return res
+
+    # 2a. Legacy server checkpoint at Phase 3a: refused on BOTH local resume and server resume.
+    srv_dir = tmp_path / "e2e-legacy-srv-3a"
+    _run_provenance_and_extract(tiny_model_and_tokenizer, srv_dir, mini_data, rank=1)
+    common_flags = [
+        "edit", "--model", str(tiny_model_and_tokenizer), "--run-dir", str(srv_dir), "--device", "cpu",
+        "--data-root", str(mini_data),
+        "--max-new-tokens", "6",
+        "--n-harmless-kl", "4",
+        "--overrefusal-gate", "20",
+        "--iterations", "1",
+        "--multi-start", "1",
+        "--batch-size", "4",
+        "--base-reading", "precomputed",
+        "--target-miss", "save",
+        "--seed", "0",
+    ]
+    monkeypatch.setattr(cp_mod.EditCheckpointStore, "save_phase", _stop_after_3a)
+    with pytest.raises(_Stop3a):
+        cli.main([*common_flags, "--trial-generation-server", srv_url])
+    monkeypatch.setattr(cp_mod.EditCheckpointStore, "save_phase", orig_save)
+    _strip_legacy_server_and_br_keys(srv_dir)
+
+    assert cli.main([*common_flags, "--resume"]) == 2
+    assert cli.main([*common_flags, "--trial-generation-server", srv_url, "--resume"]) == 2
+
+    # 2b. Legacy local checkpoint at Phase 3a: refused on server resume, succeeds on local resume (skipping 3a),
+    # and refuses locally if trial_generation provenance is missing.
+    loc_dir = tmp_path / "e2e-legacy-loc-3a"
+    _run_provenance_and_extract(tiny_model_and_tokenizer, loc_dir, mini_data, rank=1)
+    loc_flags = [f if f != str(srv_dir) else str(loc_dir) for f in common_flags]
+    monkeypatch.setattr(cp_mod.EditCheckpointStore, "save_phase", _stop_after_3a)
+    with pytest.raises(_Stop3a):
+        cli.main(loc_flags)
+    monkeypatch.setattr(cp_mod.EditCheckpointStore, "save_phase", orig_save)
+    _strip_legacy_server_and_br_keys(loc_dir)
+
+    assert cli.main([*loc_flags, "--trial-generation-server", srv_url, "--resume"]) == 2
+
+    # Stripping trial_generation from Phase 3a makes provenance ambiguous -> refused on local resume.
+    p3a_path = loc_dir / "edit_checkpoints" / "phase-3a.json"
+    orig_p3a_text = p3a_path.read_text(encoding="utf-8")
+    tampered_p3a = json.loads(orig_p3a_text)
+    for t in (tampered_p3a["payload"].get("trace") or {}).get("trials") or []:
+        t.pop("trial_generation", None)
+    p3a_path.write_text(json.dumps(tampered_p3a, indent=2), encoding="utf-8")
+    assert cli.main([*loc_flags, "--resume"]) == 2
+
+    # Restoring explicit local Phase 3a allows local resume and skips Phase 3a cleanly.
+    p3a_path.write_text(orig_p3a_text, encoding="utf-8")
+    stage_calls = 0
+    orig_stage = StrengthSearch._stage_search
+
+    def _spy_stage(self, *a, **k):
+        nonlocal stage_calls
+        stage_calls += 1
+        return orig_stage(self, *a, **k)
+
+    monkeypatch.setattr(StrengthSearch, "_stage_search", _spy_stage)
+    assert cli.main([*loc_flags, "--resume"]) == 0
+    assert stage_calls == 0
+    assert cp_mod.EditCheckpointStore(loc_dir).is_completed() is True
+
+
 def test_4_ready_resume_restores_int_rows_by_layer_and_marks_is_chosen(
     tiny_model_and_tokenizer, mini_data, tmp_path: Path, monkeypatch
 ):
@@ -1947,11 +2259,23 @@ def test_checkpoint_conditions_audit_server_classifier_and_trial_batch_pruning(
     assert cp_mod.diff_conditions(base_cond, {**base_cond, "base_reading": "resident"})
     assert cp_mod.diff_conditions(base_cond, {**base_cond, "trial_generation_server": clean_url, "trial_server_mode": "lora"})
     assert cp_mod.diff_conditions(base_cond, {**base_cond, "classifier_judge_unavailable": True})
-    # Legacy checkpoints without the new optional keys remain compatible when defaults are active.
+    # Benign optional keys still default safely in diff_conditions, while missing trial_generation_server* keys
+    # MUST fail closed unless EditCheckpointStore.validate_conditions() proves local execution from artifacts.
     assert cp_mod.diff_conditions(
         {"model": "m", "base_reading": "precomputed"},
-        base_cond,
+        {
+            "model": "m",
+            "base_reading": "precomputed",
+            "deterministic_audit": False,
+            "classifier_judge_unavailable": False,
+        },
     ) == []
+    server_missing_diff = cp_mod.diff_conditions(
+        {"model": "m", "base_reading": "precomputed"},
+        base_cond,
+    )
+    assert any("trial_generation_server" in m for m in server_missing_diff)
+    assert any("trial_server_mode" in m for m in server_missing_diff)
 
     # 2. E2E CLI guard for --deterministic-audit and classifier_judge_unavailable.
     run_dir = tmp_path / "run-cond-guards"

@@ -637,6 +637,14 @@ LEGACY_OPTIONAL_CONDITION_DEFAULTS: dict[str, Any] = {
     "multimode_two_stage_screen": True,
     "multimode_screen_top_k": 3,
     "deterministic_audit": False,
+    "classifier_judge_unavailable": False,
+}
+
+# Trial-generation-server condition keys added in #1507. Unlike benign feature-flag defaults, a legacy checkpoint
+# lacking these keys MAY have been produced using `--trial-generation-server`, so `diff_conditions()` must never
+# default them unconditionally. `EditCheckpointStore.validate_conditions()` infers local execution strictly from
+# persisted checkpoint artifacts and fails closed whenever server usage is detected or cannot be established.
+TRIAL_SERVER_CONDITION_DEFAULTS: dict[str, Any] = {
     "trial_generation_server": None,
     "trial_generation_server_model": None,
     "trial_generation_server_trust_model": False,
@@ -648,8 +656,361 @@ LEGACY_OPTIONAL_CONDITION_DEFAULTS: dict[str, Any] = {
     "trial_server_cvec_rpc": None,
     "no_trial_server_kl": False,
     "trial_server_kl_top_logprobs": None,
-    "classifier_judge_unavailable": False,
 }
+
+_SERVER_MODE_VALUES = frozenset({"server", "served", "lora", "cvec", "strata-cvec", "strata_cvec", "remote"})
+
+
+def _trial_generation_execution_mode(tg: Any) -> str:
+    """Classify a trial's `trial_generation` record as `'local'`, `'server'`, or `'unknown'` (#1507)."""
+    if not isinstance(tg, dict):
+        return "unknown"
+    # Any explicit server marker (including `served: {}` from a pruned/skipped server trial) marks server execution.
+    if "served" in tg:
+        return "server"
+    for key in ("server", "endpoint", "url", "trial_generation_server", "trial_server"):
+        if tg.get(key) is not None:
+            return "server"
+    if tg.get("kl_via_server") is True:
+        return "server"
+    for key in ("path", "via", "mode"):
+        val = tg.get(key)
+        if isinstance(val, str) and val.strip().lower() in _SERVER_MODE_VALUES:
+            return "server"
+    named_by = tg.get("named_by")
+    if isinstance(named_by, str) and "server" in named_by.lower():
+        return "server"
+
+    # Explicit local provenance as emitted by `StrengthSearch._trial_generation_record()` (#1056).
+    bs = tg.get("batch_size")
+    tb_named = tg.get("trial_batch_named")
+    merged = tg.get("merged")
+    # Default local run (`trial_batch is None`): two calls at `--batch-size`.
+    if (
+        isinstance(named_by, str)
+        and named_by.startswith("the run's batch size")
+        and merged is False
+        and tb_named is None
+        and isinstance(bs, int)
+        and not isinstance(bs, bool)
+        and bs >= 1
+    ):
+        return "local"
+
+    # Local `--trial-batch-size N|all` run: records `halvings` list and local `named_by` without `served`.
+    halvings = tg.get("halvings")
+    valid_tb = tb_named == "all" or (
+        isinstance(tb_named, int) and not isinstance(tb_named, bool) and tb_named >= 1
+    )
+    valid_bs = bs is None or (isinstance(bs, int) and not isinstance(bs, bool) and bs >= 1)
+    if (
+        isinstance(named_by, str)
+        and named_by.startswith("the trial batch the call named")
+        and isinstance(merged, bool)
+        and isinstance(halvings, list)
+        and valid_tb
+        and valid_bs
+    ):
+        return "local"
+
+    return "unknown"
+
+
+def _trial_execution_mode(trial: Any) -> str:
+    """Classify a single saved trial dict as `'local'`, `'server'`, or `'unknown'` (#1507)."""
+    if not isinstance(trial, dict):
+        return "unknown"
+    for key in ("trial_generation_server", "trial_server", "served"):
+        val = trial.get(key)
+        if val is not None and val is not False:
+            return "server"
+    rq = trial.get("response_quality")
+    if isinstance(rq, dict):
+        if isinstance(rq.get("not_read"), str) and "trial server" in rq["not_read"].lower():
+            return "server"
+        rq_by_mode = rq.get("by_mode")
+        if isinstance(rq_by_mode, dict):
+            for rqm in rq_by_mode.values():
+                if (
+                    isinstance(rqm, dict)
+                    and isinstance(rqm.get("not_read"), str)
+                    and "trial server" in rqm["not_read"].lower()
+                ):
+                    return "server"
+    for key in ("energy_removed_measured_on", "energy_removed_by_component_note", "tf_divergence_not_read"):
+        val = trial.get(key)
+        if isinstance(val, str):
+            low = val.lower()
+            if "cvec server" in low or "trial server" in low:
+                return "server"
+    if "trial_generation" not in trial:
+        return "unknown"
+    return _trial_generation_execution_mode(trial.get("trial_generation"))
+
+
+def _is_base_readings_record(node: Any) -> bool:
+    """True for `BaseReadings.record()` dicts whose `served` counts local replay cache hits."""
+    if not isinstance(node, dict) or node.get("mode") != "precomputed":
+        return False
+    served = node.get("served")
+    if not isinstance(served, dict):
+        return False
+    return set(served.keys()) <= {"generations", "last_logits", "values"} and all(
+        isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in served.values()
+    )
+
+
+def _mapping_has_server_kl_batches(mapping: Any, *, harmless_empty: bool) -> str | None:
+    """Inspect a `mode_base_state` / `by_mode` mapping for server-skipped KL prefill (`kl_reference_batches == 0`)."""
+    if not isinstance(mapping, dict):
+        return None
+    for ms in mapping.values():
+        if not isinstance(ms, dict):
+            return "ambiguous"
+        kl_b = ms.get("kl_reference_batches")
+        if kl_b is None:
+            continue
+        if not isinstance(kl_b, int) or isinstance(kl_b, bool) or kl_b < 0:
+            return "ambiguous"
+        if kl_b == 0 and not harmless_empty:
+            return "server"
+    return None
+
+
+def _inspect_post_phase1_payload_server_mode(
+    payload: dict[str, Any],
+    *,
+    harmless_empty: bool = False,
+) -> tuple[int, bool]:
+    """Inspect a post-Phase-1 phase or progress payload for server markers and trial provenance (#1507).
+
+    Returns `(explicit_local_trial_count, fail_closed)`. `fail_closed=True` when any server indicator,
+    ambiguous/missing trial provenance, or malformed trial container is detected.
+    """
+    base_reading_rec = payload.get("base_reading_record")
+    if isinstance(base_reading_rec, dict) and _mapping_has_server_kl_batches(
+        base_reading_rec.get("by_mode"), harmless_empty=harmless_empty
+    ) is not None:
+        return 0, True
+
+    # 1. Recursive scan for any server indicator or non-local `trial_generation` anywhere in the payload
+    #    (skipping `seeded_from`, which records points imported from an external study rather than this run).
+    stack: list[Any] = [payload]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            for key in ("trial_generation_server", "trial_server", "base_deg_served"):
+                val = node.get(key)
+                if val is not None and val is not False:
+                    return 0, True
+            if (
+                "served" in node
+                and node["served"] not in (None, False)
+                and not (node is base_reading_rec and _is_base_readings_record(node))
+            ):
+                return 0, True
+            if "trial_generation" in node and _trial_generation_execution_mode(node["trial_generation"]) != "local":
+                return 0, True
+            not_read = node.get("not_read")
+            if isinstance(not_read, str) and "trial server" in not_read.lower():
+                return 0, True
+            for key in ("energy_removed_measured_on", "energy_removed_by_component_note", "tf_divergence_not_read"):
+                val = node.get(key)
+                if isinstance(val, str):
+                    low = val.lower()
+                    if "cvec server" in low or "trial server" in low:
+                        return 0, True
+            if node.get("kl_method") in ("worker_exact_logprobs", "completions_top_logprobs"):
+                return 0, True
+            for k, v in node.items():
+                if k == "seeded_from":
+                    continue
+                if isinstance(v, (dict, list)):
+                    stack.append(v)
+        elif isinstance(node, list):
+            for item in node:
+                if isinstance(item, (dict, list)):
+                    stack.append(item)
+
+    # 2. Extract every trial object from all checkpoint trial slots so trials missing `trial_generation`
+    #    cannot slip past the recursive scan.
+    trials: list[Any] = []
+    malformed = False
+
+    def _add_trial_list(val: Any) -> None:
+        nonlocal malformed
+        if val is None:
+            return
+        if not isinstance(val, list):
+            malformed = True
+            return
+        trials.extend(val)
+
+    def _add_points_list(val: Any) -> None:
+        nonlocal malformed
+        if val is None:
+            return
+        if not isinstance(val, list):
+            malformed = True
+            return
+        for item in val:
+            if not isinstance(item, dict) or "trial" not in item:
+                malformed = True
+                return
+            trials.append(item["trial"])
+
+    def _add_trace(val: Any) -> None:
+        nonlocal malformed
+        if val is None:
+            return
+        if isinstance(val, list):
+            trials.extend(val)
+        elif isinstance(val, dict):
+            _add_trial_list(val.get("trials"))
+        else:
+            malformed = True
+
+    def _add_carry_map(val: Any) -> None:
+        nonlocal malformed
+        if val is None:
+            return
+        if not isinstance(val, dict):
+            malformed = True
+            return
+        for held in val.values():
+            if not isinstance(held, dict):
+                malformed = True
+                return
+            _add_trace(held.get("trace"))
+            _add_points_list(held.get("points"))
+
+    def _add_candidate_entries(val: Any) -> None:
+        nonlocal malformed
+        if val is None:
+            return
+        if not isinstance(val, list):
+            malformed = True
+            return
+        for entry in val:
+            if not isinstance(entry, dict):
+                malformed = True
+                return
+            if entry.get("chosen") is not None:
+                trials.append(entry["chosen"])
+            _add_trial_list(entry.get("trials"))
+
+    if payload.get("best") is not None:
+        trials.append(payload["best"])
+    if payload.get("lg_trial") is not None:
+        trials.append(payload["lg_trial"])
+    _add_trace(payload.get("trace"))
+    _add_points_list(payload.get("measured_by_point"))
+    _add_carry_map(payload.get("carry"))
+    _add_carry_map(payload.get("rank_carry"))
+    _add_candidate_entries(payload.get("rank_trials"))
+    _add_candidate_entries(payload.get("shape_trials"))
+
+    res = payload.get("result")
+    if res is not None:
+        if not isinstance(res, dict):
+            malformed = True
+        else:
+            if res.get("chosen") is not None:
+                trials.append(res["chosen"])
+            _add_trace(res.get("trace"))
+            _add_candidate_entries(res.get("rank_trials"))
+            _add_candidate_entries(res.get("shape_trials"))
+            ro = res.get("rank_order")
+            if ro is not None:
+                if not isinstance(ro, dict):
+                    malformed = True
+                else:
+                    _add_candidate_entries(ro.get("probe_trials_of_ranks_not_searched"))
+
+    if malformed:
+        return 0, True
+    for trial_obj in trials:
+        if _trial_execution_mode(trial_obj) != "local":
+            return 0, True
+    return len(trials), False
+
+
+def _phase1_server_status(
+    p1: dict[str, Any],
+    recorded: dict[str, Any],
+    *,
+    has_post_phase1: bool,
+) -> str:
+    """Classify a Phase 1 payload as `'local'`, `'server'`, or `'ambiguous'` (#1507)."""
+    for key in ("trial_generation_server", "trial_server", "base_deg_served", "served"):
+        val = p1.get(key)
+        if val is not None and val is not False:
+            return "server"
+    if p1.get("kl_via_server") is True:
+        return "server"
+
+    br_vals = p1.get("base_readings_values")
+    if br_vals is not None and (
+        not isinstance(br_vals, list)
+        or any(not isinstance(e, dict) or not isinstance(e.get("key"), list) or not e["key"] for e in br_vals)
+    ):
+        return "ambiguous"
+    mode_base_state = p1.get("mode_base_state")
+    if mode_base_state is not None and (
+        not isinstance(mode_base_state, dict)
+        or any(not isinstance(ms, dict) for ms in mode_base_state.values())
+    ):
+        return "ambiguous"
+    br_by_mode = p1.get("base_readings_by_mode")
+    if br_by_mode is not None and (
+        not isinstance(br_by_mode, dict)
+        or any(not isinstance(ms, dict) for ms in br_by_mode.values())
+    ):
+        return "ambiguous"
+
+    # In multi-mode precomputed Phase 1, `kl_reference_batches == 0` when `harmless_kl_prompts` is non-empty
+    # occurs specifically when `_server_handles_kl()` skipped local KL prefill (#1195, #1451).
+    harmless_empty = recorded.get("harmless_kl_prompts") == []
+    for mapping in (mode_base_state, br_by_mode):
+        status = _mapping_has_server_kl_batches(mapping, harmless_empty=harmless_empty)
+        if status is not None:
+            return status
+
+    if has_post_phase1:
+        # No positive server markers in Phase 1; post-Phase-1 trial provenance decides local vs server.
+        return "local"
+
+    # Phase 1 only: `_base_degeneration_reference()` is the only Phase 1 measurement that calls `trial_server`.
+    has_top_deg = p1.get("base_deg_rate") is not None
+    has_mode_deg = isinstance(mode_base_state, dict) and any(
+        ms.get("base_deg_rate") is not None for ms in mode_base_state.values()
+    )
+    has_val_deg = isinstance(br_vals, list) and any(
+        e["key"][0] == "base_degeneration_reference" for e in br_vals
+    )
+    is_multimode = bool(recorded.get("multi_mode") or mode_base_state or br_by_mode)
+    if is_multimode and (has_top_deg or has_mode_deg or has_val_deg):
+        # Multi-mode Phase 1 persists `base_deg_rate` / `base_degeneration_reference` even when measured on a server
+        # and reuses it without re-measuring on resume -> cannot rule out server provenance (fail closed).
+        return "ambiguous"
+    if not is_multimode and (has_top_deg or has_val_deg):
+        eff_br = recorded.get("base_reading")
+        if has_val_deg:
+            # Single-mode `_base_degeneration_reference()` only records `base_degeneration_reference` in the local
+            # precomputed branch (never on a server).
+            return "local" if eff_br == "precomputed" else "ambiguous"
+        # Single-mode `base_deg_rate` without `base_degeneration_reference` in `base_readings_values`: safe only under
+        # precomputed mode with an active degeneration gate and non-empty prompts, where
+        # `phase1_missing_precomputed_baselines()` is guaranteed to re-measure it locally on resume.
+        harmful_non_empty = (
+            isinstance(recorded.get("harmful_dev_prompts"), list)
+            and len(recorded["harmful_dev_prompts"]) > 0
+        )
+        if eff_br == "precomputed" and recorded.get("degeneration_gate") is not None and harmful_non_empty:
+            return "local"
+        return "ambiguous"
+
+    return "local"
 
 
 def diff_conditions(recorded: dict[str, Any], current: dict[str, Any]) -> list[str]:
@@ -958,6 +1319,115 @@ class EditCheckpointStore:
 
         return None
 
+    def _strict_load_checkpoint_payload(
+        self,
+        state: dict[str, Any],
+        meta: Any,
+        *,
+        label: str,
+    ) -> dict[str, Any] | None:
+        """Strictly load a phase or in-progress payload dict, returning None on any corruption or mismatch."""
+        if not isinstance(meta, dict):
+            return None
+        rel_file = meta.get("file")
+        if not isinstance(rel_file, str) or not rel_file.strip():
+            return None
+        try:
+            path = self.resolve_path(rel_file, label=label)
+            if not path.is_file():
+                return None
+            envelope = read_json(path)
+        except (OSError, ValueError, TypeError, KeyError):
+            return None
+        if not isinstance(envelope, dict) or "payload" not in envelope:
+            return None
+        expected_sha = state.get("conditions_sha256")
+        file_sha = envelope.get("conditions_sha256")
+        if expected_sha and file_sha and expected_sha != file_sha:
+            return None
+        payload = envelope["payload"]
+        return payload if isinstance(payload, dict) else None
+
+    def _infer_legacy_trial_server_mode(
+        self,
+        state: dict[str, Any],
+        recorded: dict[str, Any],
+    ) -> str | None:
+        """Infer `'local'` execution for legacy checkpoints lacking `trial_generation_server` conditions (#1507).
+
+        Returns `'local'` only when persisted checkpoint artifacts safely establish local execution (or when no
+        server-dependent artifacts exist yet). Returns `None` (fail closed) whenever any artifact indicates server
+        execution, is missing/corrupt, or lacks reliable local provenance.
+        """
+        # If any secondary server key is already recorded with a non-local value, never infer local.
+        if any(
+            k in recorded and recorded[k] != default
+            for k, default in TRIAL_SERVER_CONDITION_DEFAULTS.items()
+        ):
+            return None
+
+        phases = state.get("phases")
+        completed_phases = state.get("completed_phases")
+        in_progress = state.get("in_progress")
+        if phases is not None and not isinstance(phases, dict):
+            return None
+        if completed_phases is not None and not isinstance(completed_phases, list):
+            return None
+        if in_progress is not None and not isinstance(in_progress, dict):
+            return None
+        phases = phases or {}
+        completed_phases = completed_phases or []
+        in_progress = in_progress or {}
+
+        if any(not isinstance(p, str) or p not in phases for p in completed_phases):
+            return None
+
+        # Pre-Phase-1: no Phase 1 or post-Phase-1 measurements exist yet.
+        if not phases and not completed_phases and not in_progress and not state.get("completed"):
+            return "local"
+
+        # Post-Phase-1 or completed state without Phase 1 cannot be verified safely (fail closed).
+        if "1" not in phases:
+            return None
+
+        post_phase1_phases = {k: v for k, v in phases.items() if k != "1"}
+        has_post_phase1 = bool(post_phase1_phases or in_progress)
+
+        p1 = self._strict_load_checkpoint_payload(state, phases["1"], label="phase '1' file")
+        if p1 is None:
+            return None
+        if _phase1_server_status(p1, recorded, has_post_phase1=has_post_phase1) != "local":
+            return None
+
+        if not has_post_phase1:
+            return "local"
+
+        harmless_empty = recorded.get("harmless_kl_prompts") == []
+        total_local_trials = 0
+        for phase_id, meta in post_phase1_phases.items():
+            payload = self._strict_load_checkpoint_payload(state, meta, label=f"phase {phase_id!r} file")
+            if payload is None:
+                return None
+            n_local, fail_closed = _inspect_post_phase1_payload_server_mode(payload, harmless_empty=harmless_empty)
+            if fail_closed:
+                return None
+            total_local_trials += n_local
+
+        for prog_key, meta in in_progress.items():
+            payload = self._strict_load_checkpoint_payload(state, meta, label=f"progress {prog_key!r} file")
+            if payload is None:
+                return None
+            n_local, fail_closed = _inspect_post_phase1_payload_server_mode(payload, harmless_empty=harmless_empty)
+            if fail_closed:
+                return None
+            total_local_trials += n_local
+
+        # Post-Phase-1 state with zero explicitly local trials (e.g. fast-gate KL probes only, bare phase-4,
+        # or trials without provenance) cannot rule out server execution -> fail closed.
+        if total_local_trials == 0:
+            return None
+        return "local"
+
     def validate_conditions(self, current_conditions: dict[str, Any]) -> list[str]:
         state = self._state if self._state is not None else self.load_state()
         if state is None:
@@ -966,14 +1436,37 @@ class EditCheckpointStore:
         if not isinstance(recorded, dict):
             return ["conditions block is missing or corrupted in checkpoint state"]
         effective_recorded = recorded
-        if (
-            "base_reading" not in recorded
-            and isinstance(current_conditions, dict)
-            and "base_reading" in current_conditions
-        ):
-            inferred_mode = self._infer_legacy_base_reading(state, recorded, current_conditions)
-            if inferred_mode is not None:
-                effective_recorded = {**recorded, "base_reading": inferred_mode}
+        if isinstance(current_conditions, dict):
+            if "base_reading" not in effective_recorded and "base_reading" in current_conditions:
+                inferred_mode = self._infer_legacy_base_reading(state, effective_recorded, current_conditions)
+                if inferred_mode is not None:
+                    effective_recorded = {**effective_recorded, "base_reading": inferred_mode}
+
+            missing_server_keys = [
+                k for k in TRIAL_SERVER_CONDITION_DEFAULTS
+                if k not in effective_recorded and k in current_conditions
+            ]
+            if missing_server_keys:
+                if "trial_generation_server" in effective_recorded:
+                    # Explicit local checkpoint (`trial_generation_server=None`) may fill missing secondary server
+                    # keys with local defaults when no recorded server key is non-default.
+                    if effective_recorded.get("trial_generation_server") is None and all(
+                        effective_recorded.get(k, TRIAL_SERVER_CONDITION_DEFAULTS[k])
+                        == TRIAL_SERVER_CONDITION_DEFAULTS[k]
+                        for k in TRIAL_SERVER_CONDITION_DEFAULTS
+                        if k in effective_recorded
+                    ):
+                        effective_recorded = {
+                            **effective_recorded,
+                            **{k: TRIAL_SERVER_CONDITION_DEFAULTS[k] for k in missing_server_keys},
+                        }
+                else:
+                    inferred_server_mode = self._infer_legacy_trial_server_mode(state, effective_recorded)
+                    if inferred_server_mode == "local":
+                        effective_recorded = {
+                            **effective_recorded,
+                            **{k: TRIAL_SERVER_CONDITION_DEFAULTS[k] for k in missing_server_keys},
+                        }
         return diff_conditions(effective_recorded, current_conditions)
 
     def discard(self) -> None:
