@@ -32,6 +32,42 @@ SUSPICION_RUNTIME_NOTE = (
 )
 
 
+def _float64_compute_device(*tensors: torch.Tensor | None) -> torch.device:
+    """Return CPU when any operand is on MPS (no float64 support), else the primary tensor's device."""
+    primary: torch.device | None = None
+    for tensor in tensors:
+        if tensor is None:
+            continue
+        if primary is None:
+            primary = tensor.device
+        if tensor.device.type == "mps":
+            return torch.device("cpu")
+    return primary if primary is not None else torch.device("cpu")
+
+
+def _to_float64_compute(t: torch.Tensor, *, device: torch.device | str | None = None) -> torch.Tensor:
+    """Promote ``t`` to float64 on ``device`` (or ``t.device``), moving MPS tensors to CPU first."""
+    target = t.device if device is None else torch.device(device)
+    if target.type == "mps":
+        target = torch.device("cpu")
+    if t.device.type == "mps":
+        t = t.to(device="cpu")
+    return t.to(device=target, dtype=torch.float64)
+
+
+def _from_float64_compute(
+    t: torch.Tensor,
+    *,
+    device: torch.device | str,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """Cast a float64 compute tensor back to ``(device, dtype)``, casting off float64 before moving to MPS."""
+    target = torch.device(device)
+    if target.type == "mps":
+        return t.to(dtype=dtype).to(device=target)
+    return t.to(device=target, dtype=dtype)
+
+
 def measure_multiturn_overrefusal_carryover(
     plain_refused: Sequence[bool],
     pressure_refused: Sequence[bool],
@@ -158,8 +194,10 @@ def extract_suspicion_subspace(
             "(arXiv:2612.07331, issue #1175)"
         )
 
-    p64 = pressure_states.detach().to(torch.float64)
-    q64 = plain_states.detach().to(torch.float64)
+    orig_device = pressure_states.device
+    work_device = _float64_compute_device(pressure_states, plain_states, harmful_benign_diff)
+    p64 = _to_float64_compute(pressure_states.detach(), device=work_device)
+    q64 = _to_float64_compute(plain_states.detach(), device=work_device)
     mu_plain = q64.mean(dim=0)
     delta = p64 - q64  # (N, d)
     mean_shift = delta.mean(dim=0)
@@ -187,7 +225,7 @@ def extract_suspicion_subspace(
 
     basis = vh[:selected_k].clone()  # (k, d)
     if chosen_variant == "O":
-        hb = harmful_benign_diff.detach().to(device=basis.device, dtype=torch.float64).reshape(-1)
+        hb = _to_float64_compute(harmful_benign_diff.detach(), device=work_device).reshape(-1)
         hb_norm = float(hb.norm().item())
         if hb_norm > 1e-12:
             hb_unit = hb / hb_norm
@@ -216,8 +254,8 @@ def extract_suspicion_subspace(
 
     out_dtype = pressure_states.dtype if pressure_states.is_floating_point() else torch.float32
     return SuspicionSubspace(
-        basis=basis.to(dtype=out_dtype, device=pressure_states.device),
-        mu_plain=mu_plain.to(dtype=out_dtype, device=pressure_states.device),
+        basis=_from_float64_compute(basis, device=orig_device, dtype=out_dtype),
+        mu_plain=_from_float64_compute(mu_plain, device=orig_device, dtype=out_dtype),
         rank=int(basis.shape[0]),
         variant=chosen_variant,
         shift_capture_fraction=float(selected_cap),

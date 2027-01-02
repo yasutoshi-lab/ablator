@@ -26,7 +26,7 @@ import torch
 
 from ..provenance import real_device
 from ..evaluate.stats import bootstrap_ci, clears_floor, mean_floor, two_mean_floor
-from .direction import difference_of_means
+from .direction import difference_of_means, to_float64_compute
 from .residuals import build_texts, forward_no_cache_kwargs, render_pair, tokenize_rendered
 
 PROBE_POSITIONS = ("last_user_token", "just_before_generation")
@@ -1105,7 +1105,7 @@ def cross_validated_probe(
             f"states rows ({int(states.shape[0])}) must match labels length ({len(y)}) (issue #1404)"
         )
 
-    x_cpu = states.detach().to(device="cpu", dtype=torch.float64)
+    x_cpu = to_float64_compute(states.detach(), device=torch.device("cpu"))
     if not bool(torch.isfinite(x_cpu).all()):
         raise ValueError("states must contain only finite values (issue #1510)")
     folds = make_cv_folds(y, cv_mode=cv_mode, group_ids=group_ids, n_splits=n_splits, seed=seed)

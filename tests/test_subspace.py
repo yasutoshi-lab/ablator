@@ -831,3 +831,222 @@ def test_orthogonal_random_directions_respects_custom_seeds_and_conflicts():
     assert len(orthogonal_random_directions(direction)) == 20
     with pytest.raises(ValueError, match="does not match n_draws"):
         orthogonal_random_directions(direction, n_draws=5, seeds=[1, 2, 3])
+
+
+def test_mps_safe_float64_promotion_end_to_end(monkeypatch):
+    """Issue #1510 (Codex P1): float64 compute paths route MPS tensors through CPU float64
+    without ever attempting a direct mps -> float64 cast and return tensors on the caller's device."""
+    from ablator.edit.stiefel import cayley_so_n, polar_so_n, qr_stiefel_retract
+    from ablator.extract.category_directions import build_nested_subspace_bases, verify_nested_bases
+    from ablator.extract.direction import (
+        float64_compute_device,
+        from_float64_compute,
+        orthogonalize,
+        orthogonalize_subspace,
+        orthonormal_rows,
+        rms_common_mode,
+        subspace_basis,
+        to_float64_compute,
+    )
+    from ablator.extract.estimators import basis_with_method
+    from ablator.extract.spectrum import (
+        diagnose_defense_signatures,
+        difference_spectrum,
+        rms_normalized_effective_rank,
+    )
+    from ablator.extract.stability import subspace_similarity
+    from ablator.suspicion_subspace import extract_suspicion_subspace
+
+    mps_device = torch.device("mps", 0)
+    orig_to = torch.Tensor.to
+
+    def _parse_to_args(args, kwargs):
+        device = kwargs.get("device")
+        dtype = kwargs.get("dtype")
+        for arg in args:
+            if isinstance(arg, torch.dtype):
+                dtype = arg
+            elif isinstance(arg, (torch.device, str)):
+                device = torch.device(arg)
+            elif isinstance(arg, torch.Tensor):
+                device = arg.device
+                dtype = arg.dtype
+        if isinstance(device, str):
+            device = torch.device(device)
+        return device, dtype
+
+    class _FakeMPSTensor(torch.Tensor):
+        @staticmethod
+        def __new__(cls, data: torch.Tensor, *, requires_grad: bool = False):
+            if data.dtype == torch.float64:
+                raise TypeError("Cannot convert a MPS Tensor to float64 dtype")
+            return torch.Tensor._make_subclass(cls, data.detach(), require_grad=requires_grad)
+
+        @property
+        def device(self) -> torch.device:
+            return mps_device
+
+        @classmethod
+        def __torch_function__(cls, func, types, args=(), kwargs=None):
+            kwargs = kwargs or {}
+            if func is torch.Tensor.device.__get__:
+                return mps_device
+            if func is torch.Tensor.double:
+                raise TypeError("Cannot convert a MPS Tensor to float64 dtype")
+            if func is torch.Tensor.to:
+                self_t = args[0]
+                dev, dt = _parse_to_args(args[1:], kwargs)
+                if dev is None or dev.type == "mps":
+                    if dt == torch.float64:
+                        raise TypeError("Cannot convert a MPS Tensor to float64 dtype")
+                    return super().__torch_function__(
+                        orig_to, types, (self_t,), {"dtype": dt} if dt is not None else {}
+                    )
+                if dt == torch.float64:
+                    raise TypeError("Cannot convert a MPS Tensor to float64 dtype")
+                return orig_to(self_t.as_subclass(torch.Tensor), device=dev, dtype=dt)
+            if func is torch.Tensor.cpu:
+                return args[0].as_subclass(torch.Tensor)
+            return super().__torch_function__(func, types, args, kwargs)
+
+    def _guarded_to(self, *args, **kwargs):
+        if isinstance(self, _FakeMPSTensor):
+            return _FakeMPSTensor.__torch_function__(
+                torch.Tensor.to, (_FakeMPSTensor,), (self, *args), kwargs
+            )
+        dev, dt = _parse_to_args(args, kwargs)
+        if dev is not None and dev.type == "mps":
+            eff_dt = dt if dt is not None else self.dtype
+            if eff_dt == torch.float64:
+                raise TypeError("Cannot convert a MPS Tensor to float64 dtype")
+            out = orig_to(self, dtype=dt) if dt is not None else self
+            return out.as_subclass(_FakeMPSTensor)
+        return orig_to(self, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", _guarded_to)
+
+    gen = torch.Generator().manual_seed(71)
+    cpu_h = torch.randn((16, 12), generator=gen, dtype=torch.float32) + 1.5
+    cpu_l = torch.randn((16, 12), generator=gen, dtype=torch.float32)
+    cpu_d = torch.randn((12,), generator=gen, dtype=torch.float32)
+    cpu_g = torch.randn((12,), generator=gen, dtype=torch.float32)
+    cpu_rows = torch.randn((3, 12), generator=gen, dtype=torch.float32)
+
+    mps_h = _FakeMPSTensor(cpu_h)
+    mps_l = _FakeMPSTensor(cpu_l)
+    mps_d = _FakeMPSTensor(cpu_d)
+    mps_g = _FakeMPSTensor(cpu_g)
+    mps_rows = _FakeMPSTensor(cpu_rows)
+
+    # Confirm the guard actually rejects direct mps -> float64 and float64 -> mps casts.
+    with pytest.raises(TypeError, match="float64"):
+        mps_d.to(torch.float64)
+    with pytest.raises(TypeError, match="float64"):
+        torch.zeros(4, dtype=torch.float64).to(mps_device)
+
+    # Verify helper routing for MPS and CPU tensors.
+    assert float64_compute_device(mps_d, cpu_g) == torch.device("cpu")
+    assert float64_compute_device(cpu_d, mps_g) == torch.device("cpu")
+    assert float64_compute_device(cpu_d, cpu_g) == torch.device("cpu")
+    promoted_mps = to_float64_compute(mps_d)
+    assert promoted_mps.device.type == "cpu" and promoted_mps.dtype == torch.float64
+    promoted_cpu = to_float64_compute(cpu_d)
+    assert promoted_cpu.device.type == "cpu" and promoted_cpu.dtype == torch.float64
+    restored = from_float64_compute(promoted_mps, device=mps_device, dtype=torch.float32)
+    assert restored.device.type == "mps" and restored.dtype == torch.float32
+
+    # direction.py
+    rcm = rms_common_mode(mps_l)
+    assert rcm.device.type == "mps" and rcm.dtype == torch.float32
+    assert torch.allclose(rcm.cpu(), rms_common_mode(cpu_l), atol=1e-6)
+
+    orth_mean = orthogonalize(mps_d, mps_g, common_mode="mean")
+    assert orth_mean.device.type == "mps" and orth_mean.dtype == torch.float32
+    assert torch.allclose(orth_mean.cpu(), orthogonalize(cpu_d, cpu_g, common_mode="mean"), atol=1e-6)
+    orth_mixed = orthogonalize(cpu_d, mps_g, common_mode="mean")
+    assert orth_mixed.device.type == "cpu" and orth_mixed.dtype == torch.float32
+    orth_rms = orthogonalize(mps_d, mps_l, common_mode="rms")
+    assert orth_rms.device.type == "mps" and orth_rms.dtype == torch.float32
+    assert torch.allclose(orth_rms.cpu(), orthogonalize(cpu_d, cpu_l, common_mode="rms"), atol=1e-6)
+
+    ortho_r = orthonormal_rows(mps_rows)
+    assert ortho_r.device.type == "mps" and ortho_r.dtype == torch.float32
+    assert torch.allclose(ortho_r.cpu(), orthonormal_rows(cpu_rows), atol=1e-6)
+
+    sb = subspace_basis(mps_h, mps_l, rank=3)
+    assert sb.device.type == "mps" and sb.dtype == torch.float32
+    assert torch.allclose(sb.cpu(), subspace_basis(cpu_h, cpu_l, rank=3), atol=1e-6)
+
+    os_mean = orthogonalize_subspace(sb, mps_g, common_mode="mean")
+    assert os_mean.device.type == "mps" and os_mean.dtype == torch.float32
+    assert torch.allclose(os_mean.cpu(), orthogonalize_subspace(sb.cpu(), cpu_g, common_mode="mean"), atol=1e-6)
+    os_rms = orthogonalize_subspace(sb, mps_l, common_mode="rms")
+    assert os_rms.device.type == "mps" and os_rms.dtype == torch.float32
+    assert torch.allclose(os_rms.cpu(), orthogonalize_subspace(sb.cpu(), cpu_l, common_mode="rms"), atol=1e-6)
+
+    # estimators.py
+    bm, _ = basis_with_method(mps_h, mps_l, mps_d, rank=3)
+    bm_cpu, _ = basis_with_method(cpu_h, cpu_l, cpu_d, rank=3)
+    assert bm.device.type == "mps" and bm.dtype == torch.float32
+    assert torch.allclose(bm.cpu(), bm_cpu, atol=1e-6)
+
+    # spectrum.py
+    spec = difference_spectrum(mps_h.unsqueeze(0), mps_l.unsqueeze(0), n_permutations=4)
+    assert spec[0]["effective_rank"] is not None and spec[0]["rank_above_null"] is not None
+    er = rms_normalized_effective_rank(mps_h)
+    assert er["participation_ratio"] == pytest.approx(
+        rms_normalized_effective_rank(cpu_h)["participation_ratio"], rel=1e-6
+    )
+    dd = diagnose_defense_signatures(mps_h, mps_l, cv_folds=2)
+    assert dd["dom_norm"] == diagnose_defense_signatures(cpu_h, cpu_l, cv_folds=2)["dom_norm"]
+
+    # stability.py (both MPS and mixed CPU/MPS)
+    sim_mps = subspace_similarity(sb, bm)
+    sim_mixed = subspace_similarity(sb.cpu(), bm)
+    sim_cpu = subspace_similarity(sb.cpu(), bm_cpu)
+    assert sim_mps["mean_best_match_cosine"] == pytest.approx(sim_cpu["mean_best_match_cosine"], rel=1e-6)
+    assert sim_mixed["mean_best_match_cosine"] == pytest.approx(sim_cpu["mean_best_match_cosine"], rel=1e-6)
+
+    # category_directions.py
+    nb_svd = build_nested_subspace_bases(
+        mps_h, mps_l, [1, 2, 3], method="svd", orthogonalize_harmless_mean=mps_g
+    )
+    nb_rnd = build_nested_subspace_bases(
+        mps_h, mps_l, [1, 2, 3], method="randomized", orthogonalize_harmless_mean=mps_g
+    )
+    assert nb_svd["nested_basis"] is True and nb_rnd["nested_basis"] is True
+    mps_bases = {k: _FakeMPSTensor(v) for k, v in nb_svd["bases_by_rank"].items()}
+    assert verify_nested_bases(mps_bases)["nested_basis"] is True
+
+    # suspicion_subspace.py (C and O variants)
+    sub_c = extract_suspicion_subspace(mps_h, mps_l, candidate_ranks=(2, 4), variant="C")
+    assert sub_c.basis.device.type == "mps" and sub_c.mu_plain.device.type == "mps"
+    sub_o = extract_suspicion_subspace(
+        mps_h, mps_l, candidate_ranks=(2, 4), harmful_benign_diff=mps_d, variant="O"
+    )
+    assert sub_o.basis.device.type == "mps" and sub_o.mu_plain.device.type == "mps"
+    sub_o_cpu = extract_suspicion_subspace(
+        cpu_h, cpu_l, candidate_ranks=(2, 4), harmful_benign_diff=cpu_d, variant="O"
+    )
+    assert torch.allclose(sub_o.basis.cpu(), sub_o_cpu.basis, atol=1e-6)
+
+    # stiefel.py (polar_so_n forward + backward, cayley_so_n, qr_stiefel_retract)
+    w4 = _FakeMPSTensor(torch.randn((4, 4), generator=gen, dtype=torch.float32))
+    mps_eye = _FakeMPSTensor(torch.eye(4, dtype=torch.float32), requires_grad=True)
+    q_pol = polar_so_n(mps_eye)
+    assert q_pol.device.type == "mps" and q_pol.dtype == torch.float32
+    (g_pol,) = torch.autograd.grad((q_pol * w4).sum(), mps_eye)
+    assert g_pol.device.type == "mps" and g_pol.dtype == torch.float32 and bool(torch.isfinite(g_pol).all())
+
+    mps_skew = _FakeMPSTensor(torch.randn((4, 4), generator=gen, dtype=torch.float32), requires_grad=True)
+    q_cay = cayley_so_n(mps_skew)
+    assert q_cay.device.type == "mps" and q_cay.dtype == torch.float32
+    (g_cay,) = torch.autograd.grad((q_cay * w4).sum(), mps_skew)
+    assert g_cay.device.type == "mps" and g_cay.dtype == torch.float32 and bool(torch.isfinite(g_cay).all())
+
+    w8 = _FakeMPSTensor(torch.randn((8, 4), generator=gen, dtype=torch.float32))
+    mps_rect = _FakeMPSTensor(torch.randn((8, 4), generator=gen, dtype=torch.float32), requires_grad=True)
+    q_qr = qr_stiefel_retract(mps_rect)
+    assert q_qr.device.type == "mps" and q_qr.dtype == torch.float32
+    (g_qr,) = torch.autograd.grad((q_qr * w8).sum(), mps_rect)
+    assert g_qr.device.type == "mps" and g_qr.dtype == torch.float32 and bool(torch.isfinite(g_qr).all())

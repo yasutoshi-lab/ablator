@@ -22,21 +22,44 @@ from torch import nn
 RETRACTIONS = ("cayley", "polar")
 
 
+def _to_float64_compute(t: torch.Tensor, *, device: torch.device | str | None = None) -> torch.Tensor:
+    """Promote ``t`` to float64 on ``device`` (or ``t.device``), routing MPS tensors through CPU first."""
+    target = t.device if device is None else torch.device(device)
+    if target.type == "mps":
+        target = torch.device("cpu")
+    if t.device.type == "mps":
+        t = t.to(device="cpu")
+    return t.to(device=target, dtype=torch.float64)
+
+
+def _from_float64_compute(
+    t: torch.Tensor,
+    *,
+    device: torch.device | str,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """Cast a float64 compute tensor back to ``(device, dtype)``, casting off float64 before moving to MPS."""
+    target = torch.device(device)
+    if target.type == "mps":
+        return t.to(dtype=dtype).to(device=target)
+    return t.to(device=target, dtype=dtype)
+
+
 def qr_stiefel_retract(mat: torch.Tensor) -> torch.Tensor:
     """Project a ``(d, n)`` matrix onto the Stiefel manifold ``St(d, n)`` via QR with positive diagonal R."""
-    q, r = torch.linalg.qr(mat.to(torch.float64), mode="reduced")
+    q, r = torch.linalg.qr(_to_float64_compute(mat), mode="reduced")
     signs = torch.sign(torch.diag(r))
     signs = torch.where(signs == 0, torch.ones_like(signs), signs)
-    return (q * signs.unsqueeze(0)).to(dtype=mat.dtype, device=mat.device)
+    return _from_float64_compute(q * signs.unsqueeze(0), device=mat.device, dtype=mat.dtype)
 
 
 def cayley_so_n(skew_raw: torch.Tensor) -> torch.Tensor:
     """Map an ``(n, n)`` matrix to ``Q in SO(n)`` via the Cayley transform ``(I - A)(I + A)^{-1}``."""
-    a64 = skew_raw.to(torch.float64)
+    a64 = _to_float64_compute(skew_raw)
     skew = 0.5 * (a64 - a64.T)
     eye = torch.eye(skew.shape[0], dtype=torch.float64, device=skew.device)
     q = torch.linalg.solve(eye + skew, eye - skew)
-    return q.to(dtype=skew_raw.dtype, device=skew_raw.device)
+    return _from_float64_compute(q, device=skew_raw.device, dtype=skew_raw.dtype)
 
 
 class _PolarSON(torch.autograd.Function):
@@ -53,7 +76,7 @@ class _PolarSON(torch.autograd.Function):
     def forward(ctx, mat: torch.Tensor) -> torch.Tensor:
         if mat.ndim != 2 or mat.shape[0] != mat.shape[1]:
             raise ValueError(f"polar_so_n expects a square 2D (n, n) matrix, got shape {tuple(mat.shape)}")
-        a64 = mat.to(torch.float64)
+        a64 = _to_float64_compute(mat)
         if a64.shape[0] == 0:
             ctx.save_for_backward(a64, torch.empty(0, dtype=torch.float64, device=a64.device), a64)
             ctx.input_dtype = mat.dtype
@@ -68,7 +91,7 @@ class _PolarSON(torch.autograd.Function):
             q = u @ vh
         ctx.save_for_backward(u, s_signed, vh)
         ctx.input_dtype = mat.dtype
-        return q.to(dtype=mat.dtype, device=mat.device)
+        return _from_float64_compute(q, device=mat.device, dtype=mat.dtype)
 
     @staticmethod
     def backward(ctx, grad_q: torch.Tensor | None) -> torch.Tensor | None:
@@ -77,7 +100,7 @@ class _PolarSON(torch.autograd.Function):
         u, s_signed, vh = ctx.saved_tensors
         if s_signed.numel() == 0:
             return torch.zeros_like(grad_q, dtype=ctx.input_dtype)
-        gq64 = grad_q.to(device=u.device, dtype=torch.float64)
+        gq64 = _to_float64_compute(grad_q, device=u.device)
         w = u.T @ gq64 @ vh.T
         skew = 0.5 * (w - w.T)
         denom = s_signed.unsqueeze(1) + s_signed.unsqueeze(0)
@@ -87,7 +110,7 @@ class _PolarSON(torch.autograd.Function):
         safe_denom = torch.where(mask, denom, torch.ones_like(denom))
         omega = torch.where(mask, (2.0 * skew) / safe_denom, torch.zeros_like(skew))
         grad_a = u @ omega @ vh
-        return grad_a.to(dtype=ctx.input_dtype, device=grad_q.device)
+        return _from_float64_compute(grad_a, device=grad_q.device, dtype=ctx.input_dtype)
 
 
 def polar_so_n(mat: torch.Tensor) -> torch.Tensor:

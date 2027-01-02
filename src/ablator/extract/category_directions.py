@@ -27,9 +27,11 @@ import torch
 
 from .direction import (
     VALID_COMMON_MODES,
+    float64_compute_device,
     orthonormal_rows,
     orthogonalize,
     orthogonalize_subspace,
+    to_float64_compute,
 )
 from .estimators import (
     DEFAULT_PAIRING,
@@ -86,8 +88,9 @@ def _unit_cosine(a: torch.Tensor | None, b: torch.Tensor | None) -> float | None
     """Signed cosine similarity between two 1D vectors in float64, clamped to [-1.0, 1.0]."""
     if a is None or b is None:
         return None
-    a64 = a.detach().to(torch.float64).reshape(-1)
-    b64 = b.detach().to(torch.float64).reshape(-1)
+    work_device = float64_compute_device(a, b)
+    a64 = to_float64_compute(a.detach(), device=work_device).reshape(-1)
+    b64 = to_float64_compute(b.detach(), device=work_device).reshape(-1)
     na = float(a64.norm().item())
     nb = float(b64.norm().item())
     if na <= 0.0 or nb <= 0.0 or not math.isfinite(na) or not math.isfinite(nb):
@@ -380,7 +383,11 @@ def estimate_category_directions(
         ans = global_answers[str(l)]
         vec = _maybe_orthogonalize_layer(ans["direction"], harmless[l], orthogonalize_common_mode)
         global_dirs[l] = vec.detach().to(torch.float32).cpu() if vec is not None else None
-        raw_diff = harmful[l].to(torch.float64).mean(dim=0) - harmless[l].to(torch.float64).mean(dim=0)
+        work_dev = float64_compute_device(harmful[l], harmless[l])
+        raw_diff = (
+            to_float64_compute(harmful[l], device=work_dev).mean(dim=0)
+            - to_float64_compute(harmless[l], device=work_dev).mean(dim=0)
+        )
         global_raw_norms[l] = float(raw_diff.norm().item())
 
     if primary_layer is not None:
@@ -690,30 +697,31 @@ def _seeded_randomized_right_singular_vectors(
     ref_norm: float | None = None,
 ) -> torch.Tensor:
     """Deterministic Halko-Martinsson-Tropp randomized SVD right singular vectors seeded by `svd_seed`."""
-    m, d = int(centered.shape[0]), int(centered.shape[1])
+    c64 = to_float64_compute(centered)
+    m, d = int(c64.shape[0]), int(c64.shape[1])
     k = min(n_components, m, d)
     if k <= 0:
-        return torch.empty((0, d), dtype=torch.float64, device=centered.device)
+        return torch.empty((0, d), dtype=torch.float64, device=c64.device)
     l_dim = min(d, k + n_oversamples)
     gen = torch.Generator(device="cpu")
     gen.manual_seed(int(svd_seed))
-    omega = torch.randn((d, l_dim), generator=gen, dtype=torch.float64).to(centered.device)
-    y = centered @ omega
+    omega = torch.randn((d, l_dim), generator=gen, dtype=torch.float64).to(c64.device)
+    y = c64 @ omega
     q, _ = torch.linalg.qr(y, mode="reduced")
     for _ in range(max(0, int(n_iter))):
-        z, _ = torch.linalg.qr(centered.T @ q, mode="reduced")
-        q, _ = torch.linalg.qr(centered @ z, mode="reduced")
-    b = q.T @ centered
+        z, _ = torch.linalg.qr(c64.T @ q, mode="reduced")
+        q, _ = torch.linalg.qr(c64 @ z, mode="reduced")
+    b = q.T @ c64
     _, s, vh = torch.linalg.svd(b, full_matrices=False)
     s_max = float(s[0].item()) if s.numel() > 0 else 0.0
     scale = max(float(ref_norm) if ref_norm is not None else 0.0, s_max)
     sv_tol = max(m, d) * 16.0 * torch.finfo(torch.float64).eps * scale
     if s_max <= sv_tol:
-        return torch.empty((0, d), dtype=torch.float64, device=centered.device)
+        return torch.empty((0, d), dtype=torch.float64, device=c64.device)
     keep = int((s > sv_tol).sum().item())
     n_take = min(k, keep)
     if n_take <= 0:
-        return torch.empty((0, d), dtype=torch.float64, device=centered.device)
+        return torch.empty((0, d), dtype=torch.float64, device=c64.device)
     return _canonicalize_vh_signs(vh[:n_take])
 
 
@@ -733,6 +741,7 @@ def verify_nested_bases(
         raise ValueError(f"tol must be finite and >= 0, got {tol!r}")
     tol_f = float(tol)
     ordered_ranks = sorted(bases_by_rank)
+    work_device = float64_compute_device(*(bases_by_rank[r] for r in ordered_ranks))
     max_prefix_diff = 0.0
     max_ortho_error = 0.0
     max_containment_error = 0.0
@@ -743,7 +752,7 @@ def verify_nested_bases(
         basis = bases_by_rank[rank]
         if basis.dim() != 2:
             raise ValueError(f"Basis for rank {rank} must be 2D (k, hidden), got {tuple(basis.shape)}")
-        b64 = basis.detach().to(torch.float64)
+        b64 = to_float64_compute(basis.detach(), device=work_device)
         k_eff = int(b64.shape[0])
         if k_eff < 1:
             raise ValueError(f"Basis for rank {rank} has 0 rows")
@@ -829,8 +838,9 @@ def build_nested_subspace_bases(
     if not validated_ranks:
         raise ValueError("ranks must contain at least one positive integer")
 
-    h64 = harmful.detach().to(torch.float64)
-    l64 = harmless.detach().to(device=h64.device, dtype=torch.float64)
+    work_device = float64_compute_device(harmful, harmless, orthogonalize_harmless_mean)
+    h64 = to_float64_compute(harmful.detach(), device=work_device)
+    l64 = to_float64_compute(harmless.detach(), device=work_device)
     if not bool(torch.isfinite(h64).all()) or not bool(torch.isfinite(l64).all()):
         raise ValueError("harmful and harmless must contain only finite values (issue #1510)")
     if orthogonalize_harmless_mean is not None and not bool(torch.isfinite(orthogonalize_harmless_mean).all()):

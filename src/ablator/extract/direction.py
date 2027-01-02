@@ -12,6 +12,47 @@ import torch
 VALID_COMMON_MODES = ("mean", "rms")
 
 
+def float64_compute_device(*tensors: torch.Tensor | None) -> torch.device:
+    """Return the compute device for float64 ops: CPU if any operand is on MPS, else the first tensor's device."""
+    primary: torch.device | None = None
+    for tensor in tensors:
+        if tensor is None:
+            continue
+        if primary is None:
+            primary = tensor.device
+        if tensor.device.type == "mps":
+            return torch.device("cpu")
+    return primary if primary is not None else torch.device("cpu")
+
+
+def to_float64_compute(t: torch.Tensor, *, device: torch.device | str | None = None) -> torch.Tensor:
+    """Promote ``t`` to float64 on ``device`` (or ``t.device``), routing MPS tensors through CPU first.
+
+    PyTorch's MPS backend does not support float64, so any tensor on MPS (or targeting MPS)
+    is moved to CPU in its original dtype before casting to float64. CPU and CUDA tensors
+    remain on their device without unnecessary host transfers.
+    """
+    target = t.device if device is None else torch.device(device)
+    if target.type == "mps":
+        target = torch.device("cpu")
+    if t.device.type == "mps":
+        t = t.to(device="cpu")
+    return t.to(device=target, dtype=torch.float64)
+
+
+def from_float64_compute(
+    t: torch.Tensor,
+    *,
+    device: torch.device | str,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """Cast a float64 compute tensor back to ``(device, dtype)``, casting off float64 before moving to MPS."""
+    target = torch.device(device)
+    if target.type == "mps":
+        return t.to(dtype=dtype).to(device=target)
+    return t.to(device=target, dtype=dtype)
+
+
 def _rms_common_mode_f64(activations: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
     """Compute the RMS-normalized common mode μ̂₋ in float64 without intermediate dtype rounding."""
     if eps <= 0:
@@ -23,7 +64,7 @@ def _rms_common_mode_f64(activations: torch.Tensor, eps: float = 1e-8) -> torch.
     if activations.shape[-1] == 0:
         raise ValueError(f"activations has zero hidden dimension: shape {tuple(activations.shape)}")
 
-    x = activations.to(torch.float64)
+    x = to_float64_compute(activations)
     rms = torch.sqrt(x.pow(2).mean(dim=-1, keepdim=True))
     normalized = torch.where(rms > eps, x / rms.clamp_min(eps), torch.zeros_like(x))
     mean = normalized if activations.dim() == 1 else normalized.mean(dim=-2)
@@ -44,7 +85,11 @@ def rms_common_mode(activations: torch.Tensor, eps: float = 1e-8) -> torch.Tenso
     and an all-zero / cancelled mean returns a zero vector cleanly.
     """
     out_dtype = activations.dtype if activations.is_floating_point() else torch.float32
-    return _rms_common_mode_f64(activations, eps=eps).to(out_dtype)
+    return from_float64_compute(
+        _rms_common_mode_f64(activations, eps=eps),
+        device=activations.device,
+        dtype=out_dtype,
+    )
 
 
 def difference_of_means(harmful: torch.Tensor, harmless: torch.Tensor) -> torch.Tensor:
@@ -76,9 +121,13 @@ def orthogonalize(
     if common_mode not in VALID_COMMON_MODES:
         raise ValueError(f"Unknown common_mode {common_mode!r}; expected one of {VALID_COMMON_MODES}")
 
+    orig_device = direction.device
+    out_dtype = direction.dtype if direction.is_floating_point() else torch.float32
+    work_device = float64_compute_device(direction, harmless_mean)
+
     if common_mode == "rms":
-        mode = _rms_common_mode_f64(harmless_mean, eps=eps).to(device=direction.device)
-        d64 = direction.to(torch.float64)
+        mode = to_float64_compute(_rms_common_mode_f64(harmless_mean, eps=eps), device=work_device)
+        d64 = to_float64_compute(direction, device=work_device)
         if mode.dim() == 2:
             if d64.dim() != 2 or d64.shape[0] != mode.shape[0]:
                 raise ValueError(
@@ -93,11 +142,10 @@ def orthogonalize(
                 proj = (d64 @ mode) * mode
         out = d64 - proj
         out = out / out.norm(dim=-1, keepdim=True).clamp_min(1e-12)
-        out_dtype = direction.dtype if direction.is_floating_point() else torch.float32
-        return out.to(out_dtype)
+        return from_float64_compute(out, device=orig_device, dtype=out_dtype)
 
-    d64 = direction.to(torch.float64)
-    hm64 = harmless_mean.to(device=direction.device, dtype=torch.float64)
+    d64 = to_float64_compute(direction, device=work_device)
+    hm64 = to_float64_compute(harmless_mean, device=work_device)
     if hm64.dim() == 3:
         hm64 = hm64.mean(dim=1)
     if hm64.dim() == 2:
@@ -112,8 +160,7 @@ def orthogonalize(
         proj = (d64 @ g).unsqueeze(-1) * g  # (L+1, 1) * (hidden,) or (1,) * (hidden,)
     out = d64 - proj
     out = out / out.norm(dim=-1, keepdim=True).clamp_min(1e-12)
-    out_dtype = direction.dtype if direction.is_floating_point() else torch.float32
-    return out.to(out_dtype)
+    return from_float64_compute(out, device=orig_device, dtype=out_dtype)
 
 
 def centered_orthogonalize(direction: torch.Tensor, harmless: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
@@ -130,11 +177,12 @@ def orthonormal_rows(rows: torch.Tensor) -> torch.Tensor:
     way the mean difference (or the method's direction) does. Each row is turned so that R's diagonal is positive,
     which makes row i's inner product with input row i positive.
     """
-    compute_dtype = torch.float32 if rows.device.type == "mps" else torch.float64
-    q, r = torch.linalg.qr(rows.to(compute_dtype).T)  # (hidden, rank)
+    orig_device = rows.device
+    r64 = to_float64_compute(rows)
+    q, r = torch.linalg.qr(r64.T)  # (hidden, rank)
     signs = torch.sign(torch.diagonal(r))
     signs = torch.where(signs == 0, torch.ones_like(signs), signs)
-    return (q * signs).T.to(torch.float32)
+    return from_float64_compute((q * signs).T, device=orig_device, dtype=torch.float32)
 
 
 def subspace_basis(harmful: torch.Tensor, harmless: torch.Tensor, rank: int) -> torch.Tensor:
@@ -147,8 +195,10 @@ def subspace_basis(harmful: torch.Tensor, harmless: torch.Tensor, rank: int) -> 
     variation orthogonal to the DoM direction where diffusely-aligned refusal
     hides. Re-orthonormalized (QR) with the DoM direction first.
     """
-    h64 = harmful.to(torch.float64)
-    l64 = harmless.to(device=h64.device, dtype=torch.float64)
+    orig_device = harmful.device
+    work_device = float64_compute_device(harmful, harmless)
+    h64 = to_float64_compute(harmful, device=work_device)
+    l64 = to_float64_compute(harmless, device=work_device)
     d = h64 - l64.mean(dim=0, keepdim=True)
     dom_raw = d.mean(dim=0)
     dom_norm = float(dom_raw.norm().item())
@@ -172,7 +222,7 @@ def subspace_basis(harmful: torch.Tensor, harmless: torch.Tensor, rank: int) -> 
             n_take = min(extra, keep)
             if n_take > 0:
                 rows.extend(vh[i] for i in range(n_take))
-    return orthonormal_rows(torch.stack(rows))
+    return orthonormal_rows(torch.stack(rows)).to(device=orig_device)
 
 
 def orthogonalize_subspace(
@@ -191,18 +241,20 @@ def orthogonalize_subspace(
     """
     if common_mode not in VALID_COMMON_MODES:
         raise ValueError(f"Unknown common_mode {common_mode!r}; expected one of {VALID_COMMON_MODES}")
+    orig_device = basis.device
+    work_device = float64_compute_device(basis, harmless_mean)
     if common_mode == "rms":
-        g = _rms_common_mode_f64(harmless_mean, eps=eps).to(device=basis.device)
+        g = to_float64_compute(_rms_common_mode_f64(harmless_mean, eps=eps), device=work_device)
         if g.dim() != 1:
             raise ValueError(
                 f"orthogonalize_subspace expects a single layer's benign activations (1D or 2D), "
                 f"got shape {tuple(harmless_mean.shape)}"
             )
-        b64 = basis.to(torch.float64)
+        b64 = to_float64_compute(basis, device=work_device)
         proj = b64 @ g
         out64 = b64 - proj.unsqueeze(-1) * g
-        return orthonormal_rows(out64)
-    hm64 = harmless_mean.to(device=basis.device, dtype=torch.float64)
+        return orthonormal_rows(out64).to(device=orig_device)
+    hm64 = to_float64_compute(harmless_mean, device=work_device)
     mode = hm64.mean(dim=0) if hm64.dim() == 2 else hm64
     if mode.dim() != 1:
         raise ValueError(
@@ -210,14 +262,14 @@ def orthogonalize_subspace(
             f"got shape {tuple(harmless_mean.shape)}"
         )
     mode_norm = float(mode.norm().item())
-    b64 = basis.to(torch.float64)
+    b64 = to_float64_compute(basis, device=work_device)
     if mode_norm > 0.0:
         g = mode / mode_norm
         proj = b64 @ g
         out64 = b64 - proj.unsqueeze(-1) * g
     else:
         out64 = b64
-    return orthonormal_rows(out64)
+    return orthonormal_rows(out64).to(device=orig_device)
 
 
 def capability_subspace(states: torch.Tensor, components: int) -> torch.Tensor:

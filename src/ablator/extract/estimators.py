@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import torch
 
-from .direction import orthonormal_rows
+from .direction import float64_compute_device, orthonormal_rows, to_float64_compute
 from .stability import (
     MIN_SAMPLES_PER_COMPONENT,
     MIN_SPLITS,
@@ -283,12 +283,14 @@ def basis_with_method(harmful: torch.Tensor, harmless: torch.Tensor, method_dire
     components (issue #1510). The stored subspace is not the SVD subspace the method's row was
     taken out of, and the record says which rows the run projected onto.
     """
-    h64 = harmful.to(torch.float64)
-    l64 = harmless.to(device=h64.device, dtype=torch.float64)
+    orig_device = harmful.device
+    work_device = float64_compute_device(harmful, harmless, method_direction)
+    h64 = to_float64_compute(harmful, device=work_device)
+    l64 = to_float64_compute(harmless, device=work_device)
     d = h64 - l64
     c_raw = d - d.mean(dim=0, keepdim=True)
     c_raw_norm = float(torch.linalg.norm(c_raw, ord="fro").item())
-    row0_raw = method_direction.to(device=h64.device, dtype=torch.float64)
+    row0_raw = to_float64_compute(method_direction, device=work_device)
     row0_norm = float(row0_raw.norm().item())
     row0 = (row0_raw / row0_norm) if row0_norm > 0.0 else torch.zeros_like(row0_raw)
     centered = c_raw
@@ -308,7 +310,7 @@ def basis_with_method(harmful: torch.Tensor, harmless: torch.Tensor, method_dire
             if n_take > 0:
                 rows.extend(vh[i] for i in range(n_take))
     # row 0 keeps pointing the way the method's direction does (issue #843)
-    return orthonormal_rows(torch.stack(rows)), ("row 0 is the method's direction. The other rows are the top singular vectors of the centered "
+    return orthonormal_rows(torch.stack(rows)).to(device=orig_device), ("row 0 is the method's direction. The other rows are the top singular vectors of the centered "
                  "samples, re-orthonormalized against row 0, so the subspace is not the SVD subspace the method's "
                  "row was taken out of")
 
