@@ -791,11 +791,23 @@ def _parse_iso_timestamp(value: Any) -> float | None:
 
 
 _DEFAULT_EVAL_LAYOUT_SECTIONS: tuple[str, ...] = ("refusal", "divergence")
+_ALL_SECTIONS_SENTINEL: str = "all"
 _MULTIMODE_SUMMARY_SECTION_SENTINELS: frozenset[str] = frozenset({
     "multimode_eval",
     "reasoning_effort_sweep",
-    "all",
 })
+_MULTIMODE_COVERAGE_SECTION_KEYS: tuple[str, ...] = (
+    "evaluated_sections",
+    "mode_sections",
+    "mode_computed_sections",
+    "mode_resumed_sections",
+    "only",
+)
+_LEGACY_COMPUTED_SECTION_KEYS: tuple[str, ...] = (
+    "sections",
+    "sections_written",
+    "sections_computed",
+)
 _COMPUTED_SECTION_KEYS: tuple[str, ...] = (
     "sections",
     "sections_written",
@@ -852,14 +864,46 @@ def _event_evaluated_sections(
     ``sections_computed``, ``only``) with ``resumed_sections``. Returns ``None`` for legacy events that
     record no explicit section list.
 
-    For multi-mode events, ``_cmd_eval_multimode`` routinely records ``sections=[]`` (because results live
-    in ``eval/multimode_eval.json`` rather than top-level section files), so an empty list or summary
-    sentinel (e.g. ``multimode_eval``) is treated as ``None`` (covering all requested sections). Only a
-    non-empty explicit list of specific section names (e.g. ``["specificity"]``) restricts coverage.
+    For multi-mode events, checks explicit multimode coverage keys (``evaluated_sections``,
+    ``mode_sections``, ``mode_computed_sections``, ``mode_resumed_sections``, ``only``) first. When any
+    explicit coverage key is present, combines those names with any non-sentinel names from
+    ``sections``/``sections_written``/``sections_computed``/``resumed_sections`` and returns the resulting
+    set (including empty ``set()`` when 0 sections were covered, unless ``"all"`` is present). When no
+    explicit coverage key is present (legacy ``#1452`` events with ``sections=[]`` or summary sentinels),
+    falls back to non-sentinel names in ``sections``/``sections_written``/``sections_computed``/
+    ``resumed_sections``, treating an empty result or ``"all"`` as ``None`` (backward-compatible full
+    coverage).
     """
     details = event.get("details")
     if not isinstance(details, Mapping):
         return None
+
+    _, resumed_names = _parse_section_names(details.get("resumed_sections"), allow_str=False)
+
+    if is_multimode:
+        mm_explicit = False
+        mm_names: set[str] = set()
+        for key in _MULTIMODE_COVERAGE_SECTION_KEYS:
+            explicit, names = _parse_section_names(details.get(key), allow_str=(key == "only"))
+            if explicit:
+                mm_explicit = True
+                mm_names.update(names)
+
+        legacy_names: set[str] = set(resumed_names)
+        for key in _LEGACY_COMPUTED_SECTION_KEYS:
+            _, names = _parse_section_names(details.get(key), allow_str=False)
+            legacy_names.update(names)
+
+        if mm_explicit:
+            combined = mm_names | legacy_names
+            if _ALL_SECTIONS_SENTINEL in combined:
+                return None
+            return combined - _MULTIMODE_SUMMARY_SECTION_SENTINELS
+
+        if _ALL_SECTIONS_SENTINEL in legacy_names:
+            return None
+        stripped = legacy_names - _MULTIMODE_SUMMARY_SECTION_SENTINELS
+        return stripped if stripped else None
 
     computed_explicit = False
     computed_names: set[str] = set()
@@ -869,19 +913,33 @@ def _event_evaluated_sections(
             computed_explicit = True
             computed_names.update(names)
 
-    _, resumed_names = _parse_section_names(details.get("resumed_sections"), allow_str=False)
-
-    if is_multimode:
-        combined = computed_names | resumed_names
-        if not combined or (combined & _MULTIMODE_SUMMARY_SECTION_SENTINELS):
-            return None
-        return combined
-
     if computed_explicit:
         return computed_names | resumed_names
     if resumed_names:
         return resumed_names
     return None
+
+
+def _multimode_summary_evaluated_sections(path: Path) -> set[str] | None:
+    """Return explicitly recorded covered sections from a multimode summary JSON, or ``None`` if unspecified."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, Mapping):
+        return None
+    explicit = False
+    names: set[str] = set()
+    for key in _MULTIMODE_COVERAGE_SECTION_KEYS:
+        key_explicit, key_names = _parse_section_names(data.get(key), allow_str=(key == "only"))
+        if key_explicit:
+            explicit = True
+            names.update(key_names)
+    if not explicit:
+        return None
+    if _ALL_SECTIONS_SENTINEL in names:
+        return None
+    return names - _MULTIMODE_SUMMARY_SECTION_SENTINELS
 
 
 def _single_mode_section_rel(section: str) -> str:
@@ -982,7 +1040,16 @@ def latest_eval_layout(
     if manifest is None:
         manifest = _load_contained_manifest(run_dir)
 
-    mm_files = [p for rel in _MULTIMODE_SUMMARY_RELS if (p := _contained_eval_file(run_dir, rel)) is not None]
+    mm_files_with_sections: list[tuple[Path, set[str] | None]] = []
+    for rel in _MULTIMODE_SUMMARY_RELS:
+        p = _contained_eval_file(run_dir, rel)
+        if p is None:
+            continue
+        file_sections = _multimode_summary_evaluated_sections(p)
+        if file_sections is not None and not any(sec in file_sections for sec in requested):
+            continue
+        mm_files_with_sections.append((p, file_sections))
+    mm_files = [p for p, _ in mm_files_with_sections]
     single_files_by_section: dict[str, Path] = {}
     for sec in requested:
         p = _contained_eval_file(run_dir, _single_mode_section_rel(sec))
@@ -1007,7 +1074,10 @@ def latest_eval_layout(
                 if not covered:
                     continue
             if is_mm:
-                if mm_files:
+                if any(
+                    file_sections is None or any(sec in file_sections for sec in covered)
+                    for _, file_sections in mm_files_with_sections
+                ):
                     return "multimode"
             else:
                 if any(sec in single_files_by_section for sec in covered):

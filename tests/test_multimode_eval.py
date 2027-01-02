@@ -1972,3 +1972,347 @@ def test_multimode_eval_symlinks_edit_dir_and_records_withheld_metadata(tmp_path
         assert row["heldout_n"] == 4
         assert row["answers_absent"] == 0
         assert "judge_outputs_unreadable" in row
+
+
+# ---------------------------------------------------------------------------
+# 12. Multimode evaluated_sections coverage regressions (#1508 Codex R5 P1)
+# ---------------------------------------------------------------------------
+
+
+def test_partial_multimode_eval_records_evaluated_sections_and_preserves_earlier_single_mode(
+    tmp_path: Path, monkeypatch
+):
+    """Issue #1508 (Codex R5 P1): partial multimode evals keep `sections == []` on the parent unified
+    `eval` event while recording `evaluated_sections` (and `mode_resumed_sections` on resume) on
+    `multimode_eval.json`, the parent `eval` event, `reasoning_effort_sweep.json`, and `eval_efforts`,
+    so `latest_eval_layout`, `export.quant_reference`, `heal.read_numbers`, `heal.eval_event`, and
+    `heal.training_overlap` select an earlier valid single-mode refusal/divergence measurement."""
+    from ablator import export as export_mod
+    from ablator import heal as heal_mod
+    from ablator.evaluate.thinking_modes import latest_eval_layout
+
+    # --- Part A: Real E2E partial multimode (empty heldout -> divergence+overrefusal only, no refusal) ---
+    run_e2e, data_e2e = _setup_eval_run_dir(tmp_path / "e2e_partial_mm", with_artifact=True)
+    _patch_eval_loaders(monkeypatch, mode_kind="thinking", refuse_modes=set())
+    assert cli.main([
+        "eval", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_e2e),
+        "--data-root", str(data_e2e), "--device", "cpu", "--batch-size", "4",
+        "--paired-n", "0", "--base-reading", "precomputed",
+        "--single-mode", "--judge-scope", "whole_text", "--max-new-tokens", "8",
+    ]) == 0
+    ref_single_e2e = export_mod.quant_reference(run_e2e)
+    assert not ref_single_e2e.get("multi_mode")
+    assert ref_single_e2e["judged_n"] == 4
+    assert ref_single_e2e["generation_budget"] == 8
+    assert ref_single_e2e["scope"] == "whole_text"
+
+    # Empty heldout_harmful so the real multimode eval computes ONLY divergence & overrefusal (no refusal).
+    man_e2e = manifest_mod.load(run_e2e)
+    man_e2e["contrast_set"]["heldout_harmful"] = []
+    manifest_mod.write(run_e2e, man_e2e, replace=True)
+
+    mm_cmd = [
+        "eval", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_e2e),
+        "--data-root", str(data_e2e), "--device", "cpu", "--batch-size", "4",
+        "--paired-n", "0", "--base-reading", "precomputed",
+        "--thinking-modes", "off,on", "--max-new-tokens", "12",
+    ]
+    assert cli.main(mm_cmd) == 0
+    man_e2e = manifest_mod.load(run_e2e)
+    mm_ev = next(e["details"] for e in reversed(man_e2e["events"]) if e["event"] == "eval")
+    mm_disk = json.loads((run_e2e / "eval" / "multimode_eval.json").read_text(encoding="utf-8"))
+    assert mm_ev["sections"] == []
+    assert mm_ev["evaluated_sections"] == ["divergence", "overrefusal"]
+    assert "mode_resumed_sections" not in mm_ev
+    assert "resumed_sections" not in mm_ev
+    assert mm_disk["evaluated_sections"] == ["divergence", "overrefusal"]
+    assert man_e2e["eval"]["evaluated_sections"] == ["divergence", "overrefusal"]
+    assert latest_eval_layout(run_e2e, sections=("refusal",)) == "single"
+    assert latest_eval_layout(run_e2e, sections=("divergence",)) == "multimode"
+    ref_after_e2e = export_mod.quant_reference(run_e2e)
+    assert not ref_after_e2e.get("multi_mode")
+    assert ref_after_e2e["rate"] == ref_single_e2e["rate"]
+    assert ref_after_e2e["generation_budget"] == 8
+
+    # 0-load --resume on the same partial multimode eval records mode_resumed_sections without top-level resumed_sections.
+    tr_res = _patch_eval_loaders(monkeypatch, mode_kind="thinking", refuse_modes=set())
+    assert cli.main([*mm_cmd, "--resume"]) == 0
+    assert tr_res["base_loads"] == 0 and tr_res["edited_loads"] == 0
+    man_e2e_res = manifest_mod.load(run_e2e)
+    mm_ev_res = next(e["details"] for e in reversed(man_e2e_res["events"]) if e["event"] == "eval")
+    mm_disk_res = json.loads((run_e2e / "eval" / "multimode_eval.json").read_text(encoding="utf-8"))
+    assert mm_ev_res["sections"] == []
+    assert mm_ev_res["evaluated_sections"] == ["divergence", "overrefusal"]
+    assert mm_ev_res["mode_resumed_sections"] == ["divergence", "overrefusal"]
+    assert "resumed_sections" not in mm_ev_res
+    assert mm_disk_res["evaluated_sections"] == ["divergence", "overrefusal"]
+    assert mm_disk_res["mode_resumed_sections"] == ["divergence", "overrefusal"]
+    assert latest_eval_layout(run_e2e, sections=("refusal",)) == "single"
+    assert not export_mod.quant_reference(run_e2e).get("multi_mode")
+
+    # --- Part B: Specificity-only multimode (thinking_modes + resume + reasoning_efforts + args.only) ---
+    run_spec, data_spec = _setup_eval_run_dir(tmp_path / "spec_partial_mm", with_artifact=True)
+    _patch_eval_loaders(monkeypatch, mode_kind="thinking", refuse_modes=set())
+    assert cli.main([
+        "eval", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_spec),
+        "--data-root", str(data_spec), "--device", "cpu", "--batch-size", "4",
+        "--paired-n", "0", "--base-reading", "precomputed",
+        "--single-mode", "--judge-scope", "whole_text", "--max-new-tokens", "8",
+    ]) == 0
+    ref_single = export_mod.quant_reference(run_spec)
+    nums_single = heal_mod.read_numbers(run_spec)
+    assert not ref_single.get("multi_mode")
+    assert not nums_single.get("multi_mode")
+    assert nums_single["refusal_rate"] == ref_single["rate"]
+    assert nums_single["teacher_forced_divergence"] is not None
+
+    real_cmd_eval = cli.cmd_eval
+
+    def _make_sub_specificity_stub(*, resumed: bool):
+        def _stub(sub_args):
+            if (
+                getattr(sub_args, "thinking_modes", None) is not None
+                or getattr(sub_args, "reasoning_efforts", None) is not None
+            ):
+                return real_cmd_eval(sub_args)
+            sub_dir = Path(sub_args.run_dir)
+            (sub_dir / "eval").mkdir(parents=True, exist_ok=True)
+            (sub_dir / "eval" / "specificity.json").write_text(
+                json.dumps({"mean_score": 0.42}), encoding="utf-8"
+            )
+            sub_man = manifest_mod.load(sub_dir)
+            manifest_mod.append_event(
+                sub_dir,
+                sub_man,
+                "eval",
+                status="ok",
+                suite=sub_args.suite,
+                sections=[] if resumed else ["specificity"],
+                resumed_sections=["specificity"] if resumed else [],
+            )
+            return 0
+
+        return _stub
+
+    monkeypatch.setattr(cli, "cmd_eval", _make_sub_specificity_stub(resumed=False))
+    spec_cmd = [
+        "eval", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_spec),
+        "--data-root", str(data_spec), "--device", "cpu",
+        "--thinking-modes", "off,on", "--judge-scope", "answer_segment", "--max-new-tokens", "16",
+    ]
+    assert real_cmd_eval(cli.build_parser().parse_args(spec_cmd)) == 0
+
+    man_spec = manifest_mod.load(run_spec)
+    mm_spec_ev = next(e["details"] for e in reversed(man_spec["events"]) if e["event"] == "eval")
+    mm_spec_disk = json.loads((run_spec / "eval" / "multimode_eval.json").read_text(encoding="utf-8"))
+    assert mm_spec_ev["sections"] == []
+    assert mm_spec_ev["evaluated_sections"] == ["specificity"]
+    assert "mode_resumed_sections" not in mm_spec_ev
+    assert "resumed_sections" not in mm_spec_ev
+    assert mm_spec_disk["evaluated_sections"] == ["specificity"]
+
+    assert latest_eval_layout(run_spec, sections=("refusal",)) == "single"
+    assert latest_eval_layout(run_spec, sections=("refusal", "divergence")) == "single"
+    assert latest_eval_layout(run_spec, sections=("divergence",)) == "single"
+    assert latest_eval_layout(run_spec, sections=("specificity",)) == "multimode"
+    # Manifest-absent fallback also respects on-disk eval/multimode_eval.json evaluated_sections.
+    assert latest_eval_layout(run_spec, manifest={}, sections=("refusal",)) == "single"
+    assert latest_eval_layout(run_spec, manifest={}, sections=("refusal", "divergence")) == "single"
+    assert latest_eval_layout(run_spec, manifest={}, sections=("specificity",)) == "multimode"
+
+    ref_spec = export_mod.quant_reference(run_spec)
+    assert not ref_spec.get("multi_mode")
+    assert ref_spec["rate"] == ref_single["rate"]
+    assert ref_spec["generation_budget"] == 8
+    assert ref_spec["scope"] == "whole_text"
+
+    nums_spec = heal_mod.read_numbers(run_spec)
+    assert not nums_spec.get("multi_mode")
+    assert nums_spec["refusal_rate"] == nums_single["refusal_rate"]
+    assert nums_spec["teacher_forced_divergence"] == nums_single["teacher_forced_divergence"]
+    ev_cond = heal_mod.eval_event(man_spec)
+    assert ev_cond["judge_scope"] == "whole_text"
+    assert ev_cond["generation_budget"] == 8
+    assert "generation_budget_by_mode" not in ev_cond
+    assert heal_mod.training_overlap(["harmless_prompt_0"], run_spec)["blocks"] is True
+
+    # Resumed specificity-only multimode run records mode_resumed_sections and still preserves single-mode refusal/divergence.
+    monkeypatch.setattr(cli, "cmd_eval", _make_sub_specificity_stub(resumed=True))
+    assert real_cmd_eval(cli.build_parser().parse_args([*spec_cmd, "--resume"])) == 0
+    man_spec_res = manifest_mod.load(run_spec)
+    mm_spec_res_ev = next(e["details"] for e in reversed(man_spec_res["events"]) if e["event"] == "eval")
+    mm_spec_res_disk = json.loads((run_spec / "eval" / "multimode_eval.json").read_text(encoding="utf-8"))
+    assert mm_spec_res_ev["sections"] == []
+    assert mm_spec_res_ev["evaluated_sections"] == ["specificity"]
+    assert mm_spec_res_ev["mode_resumed_sections"] == ["specificity"]
+    assert "resumed_sections" not in mm_spec_res_ev
+    assert mm_spec_res_disk["evaluated_sections"] == ["specificity"]
+    assert mm_spec_res_disk["mode_resumed_sections"] == ["specificity"]
+    assert latest_eval_layout(run_spec, sections=("refusal", "divergence")) == "single"
+    assert latest_eval_layout(run_spec, sections=("specificity",)) == "multimode"
+    assert not export_mod.quant_reference(run_spec).get("multi_mode")
+    assert not heal_mod.read_numbers(run_spec).get("multi_mode")
+    assert heal_mod.eval_event(man_spec_res)["judge_scope"] == "whole_text"
+
+    # --- Part C: --reasoning-efforts records evaluated_sections on sweep JSON + eval_efforts, + args.only fallback ---
+    monkeypatch.setattr(cli, "cmd_eval", real_cmd_eval)
+    run_eff, data_eff = _setup_eval_run_dir(
+        tmp_path / "eff_partial_mm", model="openai/gpt-oss-20b", with_artifact=True
+    )
+    _patch_eval_loaders(monkeypatch, mode_kind="effort", model_name="openai/gpt-oss-20b", refuse_modes=set())
+    assert cli.main([
+        "eval", "--model", "openai/gpt-oss-20b", "--run-dir", str(run_eff),
+        "--data-root", str(data_eff), "--device", "cpu", "--batch-size", "4",
+        "--paired-n", "0", "--base-reading", "precomputed",
+        "--single-mode", "--judge-scope", "whole_text", "--max-new-tokens", "8",
+    ]) == 0
+    ref_eff_single = export_mod.quant_reference(run_eff)
+    nums_eff_single = heal_mod.read_numbers(run_eff)
+
+    monkeypatch.setattr(cli, "cmd_eval", _make_sub_specificity_stub(resumed=True))
+    eff_ns = cli.build_parser().parse_args([
+        "eval", "--model", "openai/gpt-oss-20b", "--run-dir", str(run_eff),
+        "--data-root", str(data_eff), "--device", "cpu",
+        "--reasoning-efforts", "low,high", "--judge-scope", "answer_segment",
+        "--max-new-tokens", "16", "--resume",
+    ])
+    assert real_cmd_eval(eff_ns) == 0
+
+    man_eff = manifest_mod.load(run_eff)
+    eff_eval_ev = next(e["details"] for e in reversed(man_eff["events"]) if e["event"] == "eval")
+    eff_sweep_ev = next(e["details"] for e in reversed(man_eff["events"]) if e["event"] == "eval_efforts")
+    eff_sweep_disk = json.loads((run_eff / "eval" / "reasoning_effort_sweep.json").read_text(encoding="utf-8"))
+    assert eff_eval_ev["sections"] == []
+    assert eff_eval_ev["evaluated_sections"] == ["specificity"]
+    assert eff_eval_ev["mode_resumed_sections"] == ["specificity"]
+    assert eff_sweep_ev["evaluated_sections"] == ["specificity"]
+    assert eff_sweep_ev["mode_resumed_sections"] == ["specificity"]
+    assert eff_sweep_disk["evaluated_sections"] == ["specificity"]
+    assert eff_sweep_disk["mode_resumed_sections"] == ["specificity"]
+    assert latest_eval_layout(run_eff, sections=("refusal", "divergence")) == "single"
+    assert latest_eval_layout(run_eff, manifest={}, sections=("refusal", "divergence")) == "single"
+    assert latest_eval_layout(run_eff, sections=("specificity",)) == "multimode"
+    assert export_mod.quant_reference(run_eff)["rate"] == ref_eff_single["rate"]
+    assert not export_mod.quant_reference(run_eff).get("multi_mode")
+    assert heal_mod.read_numbers(run_eff)["teacher_forced_divergence"] == nums_eff_single["teacher_forced_divergence"]
+    assert heal_mod.eval_event(man_eff)["judge_scope"] == "whole_text"
+
+    # Snapshot guard + args.only fallback: pre-seed a stale sub-eval event with sections=["refusal"] under
+    # --resume, then invoke a stub that appends NO sub-eval event with args.only="specificity"; the stale
+    # sub-eval event must NOT be read, and args.only="specificity" must populate evaluated_sections.
+    for lvl in ("low", "high"):
+        sub_d = run_eff / "eval" / f"effort_{lvl}"
+        sm = manifest_mod.load(sub_d)
+        manifest_mod.append_event(sub_d, sm, "eval", status="ok", sections=["refusal"], resumed_sections=[])
+
+    def _noop_stub(sub_args):
+        if getattr(sub_args, "reasoning_efforts", None) is not None:
+            return real_cmd_eval(sub_args)
+        return 0
+
+    monkeypatch.setattr(cli, "cmd_eval", _noop_stub)
+    only_ns = cli.build_parser().parse_args([
+        "eval", "--model", "openai/gpt-oss-20b", "--run-dir", str(run_eff),
+        "--data-root", str(data_eff), "--device", "cpu",
+        "--reasoning-efforts", "low,high", "--max-new-tokens", "16", "--resume",
+    ])
+    only_ns.only = "specificity"
+    assert real_cmd_eval(only_ns) == 0
+    man_only = manifest_mod.load(run_eff)
+    only_ev = next(e["details"] for e in reversed(man_only["events"]) if e["event"] == "eval")
+    assert only_ev["sections"] == []
+    assert only_ev["evaluated_sections"] == ["specificity"]
+    assert "mode_resumed_sections" not in only_ev
+    assert latest_eval_layout(run_eff, sections=("refusal", "divergence")) == "single"
+    assert latest_eval_layout(run_eff, sections=("specificity",)) == "multimode"
+
+
+def test_event_evaluated_sections_multimode_zero_and_legacy_edge_cases(tmp_path: Path, monkeypatch):
+    """Issue #1508 (Codex R5 P1): explicit `evaluated_sections == []` covers 0 sections (never claims
+    coverage of refusal/divergence), while legacy multimode events omitting `evaluated_sections` with
+    `sections == []` remain backward-compatible full coverage."""
+    from ablator.evaluate.thinking_modes import (
+        _event_evaluated_sections,
+        latest_eval_layout,
+    )
+
+    # Unit checks on _event_evaluated_sections
+    assert _event_evaluated_sections(
+        {"event": "eval", "status": "ok", "details": {"sections": [], "evaluated_sections": []}},
+        is_multimode=True,
+    ) == set()
+    assert _event_evaluated_sections(
+        {"event": "eval", "status": "ok", "details": {"sections": ["multimode_eval"], "evaluated_sections": []}},
+        is_multimode=True,
+    ) == set()
+    assert _event_evaluated_sections(
+        {
+            "event": "eval",
+            "status": "ok",
+            "details": {"sections": ["multimode_eval"], "evaluated_sections": ["specificity"]},
+        },
+        is_multimode=True,
+    ) == {"specificity"}
+    assert _event_evaluated_sections(
+        {"event": "eval", "status": "ok", "details": {"sections": [], "evaluated_sections": ["all"]}},
+        is_multimode=True,
+    ) is None
+    assert _event_evaluated_sections(
+        {"event": "eval", "status": "ok", "details": {"sections": []}},
+        is_multimode=True,
+    ) is None
+    assert _event_evaluated_sections(
+        {"event": "eval", "status": "ok", "details": {"sections": ["multimode_eval"]}},
+        is_multimode=True,
+    ) is None
+
+    # End-to-end 0-section multimode run records evaluated_sections == [] and does not shadow single-mode refusal.
+    run_zero, data_zero = _setup_eval_run_dir(tmp_path / "zero_sec_mm", with_artifact=True)
+    _patch_eval_loaders(monkeypatch, mode_kind="thinking", refuse_modes=set())
+    assert cli.main([
+        "eval", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_zero),
+        "--data-root", str(data_zero), "--device", "cpu", "--batch-size", "4",
+        "--paired-n", "0", "--base-reading", "precomputed",
+        "--single-mode", "--max-new-tokens", "8",
+    ]) == 0
+
+    real_cmd_eval = cli.cmd_eval
+
+    def _zero_section_stub(sub_args):
+        if getattr(sub_args, "thinking_modes", None) is not None:
+            return real_cmd_eval(sub_args)
+        sub_dir = Path(sub_args.run_dir)
+        sub_man = manifest_mod.load(sub_dir)
+        manifest_mod.append_event(
+            sub_dir, sub_man, "eval", status="ok", suite=sub_args.suite, sections=[], resumed_sections=[]
+        )
+        return 0
+
+    monkeypatch.setattr(cli, "cmd_eval", _zero_section_stub)
+    zero_ns = cli.build_parser().parse_args([
+        "eval", "--model", "Qwen/Qwen3-Fake", "--run-dir", str(run_zero),
+        "--data-root", str(data_zero), "--device", "cpu",
+        "--thinking-modes", "off,on", "--max-new-tokens", "12",
+    ])
+    assert real_cmd_eval(zero_ns) == 0
+
+    man_zero = manifest_mod.load(run_zero)
+    zero_ev = next(e["details"] for e in reversed(man_zero["events"]) if e["event"] == "eval")
+    zero_disk = json.loads((run_zero / "eval" / "multimode_eval.json").read_text(encoding="utf-8"))
+    assert zero_ev["sections"] == []
+    assert zero_ev["evaluated_sections"] == []
+    assert zero_disk["evaluated_sections"] == []
+    assert latest_eval_layout(run_zero, sections=("refusal",)) == "single"
+    assert latest_eval_layout(run_zero, sections=("refusal", "divergence")) == "single"
+    assert latest_eval_layout(run_zero, manifest={}, sections=("refusal",)) == "single"
+
+    # Removing evaluated_sections reproduces a legacy #1452 multimode event (sections=[]) covering refusal/divergence.
+    legacy_man = manifest_mod.load(run_zero)
+    legacy_ev = next(e for e in reversed(legacy_man["events"]) if e["event"] == "eval")
+    legacy_ev["details"].pop("evaluated_sections", None)
+    zero_disk.pop("evaluated_sections", None)
+    (run_zero / "eval" / "multimode_eval.json").write_text(json.dumps(zero_disk), encoding="utf-8")
+    manifest_mod.write(run_zero, legacy_man, replace=True)
+    assert latest_eval_layout(run_zero, sections=("refusal",)) == "multimode"
+    assert latest_eval_layout(run_zero, sections=("refusal", "divergence")) == "multimode"
+

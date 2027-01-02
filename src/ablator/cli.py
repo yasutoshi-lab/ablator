@@ -16069,7 +16069,7 @@ def _cmd_eval_multimode(
     from .base_reading import BaseReadings, BaseReplay, RecordingBase, release as _release_base, resident_record
     from .evaluate.refusal import REFUSAL_LABELS
     from .evaluate.stats import wilson as _wilson_ci
-    from .evaluate.thinking_modes import summarize_multimode_eval
+    from .evaluate.thinking_modes import _parse_section_names, summarize_multimode_eval
     from .event_log import read_step_events as _read_step_events
     from .multimode import finalize_multimode_plan, use_mode_context
     from .system_prompt import use_condition_system_message as _use_sp_cond
@@ -16690,6 +16690,9 @@ def _cmd_eval_multimode(
     by_effort_compat: dict[str, dict[str, Any]] = {}
     mode_decisions: dict[str, dict[str, Any]] = {}
     mode_labels: dict[str, str] = {}
+    sub_sections_observed = False
+    mode_computed_sections: set[str] = set()
+    mode_resumed_sections: set[str] = set()
 
     for m_spec in plan["modes"]:
         m_name = m_spec["name"]
@@ -16719,6 +16722,18 @@ def _cmd_eval_multimode(
         prev_sub_events = _read_step_events(sub_dir, "eval")
         prev_sub_count = len(prev_sub_events)
         prev_sub_attempts = {ev.get("attempt") for ev in prev_sub_events if ev.get("attempt") is not None}
+        prev_sub_ok_eval_count = 0
+        if (sub_dir / manifest_mod.MANIFEST_NAME).is_file():
+            try:
+                _pre_sub_man = manifest_mod.load(sub_dir)
+                if isinstance(_pre_sub_man, dict):
+                    prev_sub_ok_eval_count = sum(
+                        1
+                        for e in (_pre_sub_man.get("events") or [])
+                        if isinstance(e, dict) and e.get("event") == "eval" and e.get("status") == "ok"
+                    )
+            except Exception:  # noqa: BLE001
+                prev_sub_ok_eval_count = 0
 
         if kind == "reasoning_efforts":
             eff_spec = m_spec.get("reasoning_effort") or {}
@@ -17049,14 +17064,31 @@ def _cmd_eval_multimode(
         div_data = _read_sub_json("divergence.json")
         over_data = _read_sub_json("overrefusal.json")
         sub_loaded = manifest_mod.load(sub_dir)
-        sub_eval_ev = next(
-            (
-                e.get("details") or {}
-                for e in reversed(sub_loaded.get("events") or [])
-                if isinstance(e, dict) and e.get("event") == "eval" and e.get("status") == "ok"
-            ),
-            {},
+        sub_ok_eval_events = [
+            e
+            for e in (sub_loaded.get("events") or [])
+            if isinstance(e, dict) and e.get("event") == "eval" and e.get("status") == "ok"
+        ]
+        sub_eval_ev = (
+            sub_ok_eval_events[-1].get("details")
+            if sub_ok_eval_events and isinstance(sub_ok_eval_events[-1].get("details"), dict)
+            else {}
         )
+        new_sub_eval_ev = (
+            sub_ok_eval_events[-1].get("details")
+            if len(sub_ok_eval_events) > prev_sub_ok_eval_count
+            and isinstance(sub_ok_eval_events[-1].get("details"), dict)
+            else None
+        )
+        if new_sub_eval_ev is not None:
+            sec_explicit, sec_names = _parse_section_names(new_sub_eval_ev.get("sections"), allow_str=False)
+            res_explicit, res_names = _parse_section_names(
+                new_sub_eval_ev.get("resumed_sections"), allow_str=False
+            )
+            if sec_explicit or res_explicit:
+                sub_sections_observed = True
+                mode_computed_sections.update(sec_names)
+                mode_resumed_sections.update(res_names)
         resolved_budget = sub_eval_ev.get("generation_budget")
         if resolved_budget is None:
             resolved_budget = refusal_data.get("generation_budget", sub_args.max_new_tokens)
@@ -17243,6 +17275,22 @@ def _cmd_eval_multimode(
     )
     record_step_timing(manifest, "eval", step_timing)
 
+    evaluated_sections: list[str] | None = None
+    if sub_sections_observed:
+        evaluated_sections = sorted(mode_computed_sections | mode_resumed_sections)
+    else:
+        only_explicit, only_names = _parse_section_names(getattr(args, "only", None), allow_str=True)
+        if only_explicit:
+            evaluated_sections = sorted(only_names)
+
+    def _section_coverage_fields() -> dict[str, list[str]]:
+        if evaluated_sections is None:
+            return {}
+        fields: dict[str, list[str]] = {"evaluated_sections": list(evaluated_sections)}
+        if mode_resumed_sections:
+            fields["mode_resumed_sections"] = sorted(mode_resumed_sections)
+        return fields
+
     multimode_payload: dict[str, Any] = {
         "schema_version": 1,
         "model": args.model,
@@ -17254,6 +17302,7 @@ def _cmd_eval_multimode(
         "summary": summary_out,
         "gate": gate_out,
         "base_reading": base_reading_rec,
+        **_section_coverage_fields(),
     }
     manifest_mod.write_json(eval_dir / "multimode_eval.json", multimode_payload, ensure_ascii=False, indent=2)
     manifest_mod.update(manifest, eval=multimode_payload)
@@ -17293,6 +17342,7 @@ def _cmd_eval_multimode(
         judge_scope=getattr(args, "judge_scope", None),
         sections=[],
         multimode_eval_file="eval/multimode_eval.json",
+        **_section_coverage_fields(),
     )
 
     if kind == "reasoning_efforts":
@@ -17315,6 +17365,7 @@ def _cmd_eval_multimode(
             "efforts": list(plan["mode_names"]),
             "budgets_by_effort": dict(explicit_eb),
             "by_effort": by_effort_compat,
+            **_section_coverage_fields(),
         }
         manifest_mod.write_json(
             eval_dir / "reasoning_effort_sweep.json", sweep_payload, ensure_ascii=False, indent=2
@@ -17331,6 +17382,7 @@ def _cmd_eval_multimode(
                 lvl: {"refusal_rate": row.get("refusal_rate"), "generation_budget": row.get("generation_budget")}
                 for lvl, row in by_effort_compat.items()
             },
+            **_section_coverage_fields(),
         )
 
     if event_log is not None:
