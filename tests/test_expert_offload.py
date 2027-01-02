@@ -505,3 +505,291 @@ def test_strength_search_wires_maybe_populate_hot_experts_and_matches_plain_edit
     assert res_hooked["alpha_mlp"] == res_plain["alpha_mlp"]
     ids = torch.tensor([[3, 4, 5], [6, 7, 8]])
     assert torch.equal(_logits(hooked, ids), _logits(plain, ids))
+
+
+def test_unpin_offloaded_experts_preserves_disk_offloaded_edits_and_undo_lifecycle(tmp_path):
+    """#1506: disk-offloaded fused experts (`state is None`) preserve in-place edits across
+    pin -> edit -> unpin -> forward, support post-unpin WeightUndo.restore(), and release RAM
+    back to disk when unedited or reverted."""
+    from accelerate.hooks import (
+        AlignDevicesHook,
+        add_hook_to_module,
+        attach_align_device_hook,
+    )
+    from accelerate.utils import OffloadedWeightsLoader, offload_state_dict
+
+    from ablator.edit.undo import WeightUndo
+    from ablator.edit.weights import _OverlayWeightsMap, apply_edit, find_edit_modules
+
+    ids = torch.randint(0, 64, (2, 4), generator=torch.Generator().manual_seed(1506))
+    plain = _tiny_moe()
+    ref_logits = _logits(plain, ids)
+
+    disk_model = _tiny_moe()
+    state_dict = {k: v.detach().to("cpu").clone() for k, v in disk_model.state_dict().items()}
+    offload_dir = tmp_path / "disk_offload"
+    index = offload_state_dict(offload_dir, state_dict)
+    loader = OffloadedWeightsLoader(save_folder=offload_dir, index=index)
+    add_hook_to_module(disk_model, AlignDevicesHook(io_same_device=True), append=True)
+    attach_align_device_hook(disk_model, execution_device=torch.device("cpu"), offload=True, weights_map=loader)
+
+    exp0 = disk_model.model.layers[0].mlp.experts
+    orig_wmap = exp0._hf_hook.weights_map
+    # Verify genuine disk offload (`state is None` in `_read`).
+    _, state_check, _ = expert_offload._read(orig_wmap, "down_proj")
+    assert state_check is None
+    assert torch.equal(_logits(disk_model, ids), ref_logits)
+
+    # 1) Unedited pin -> unpin leaves disk weights_map unwrapped (zero RAM overlay).
+    expert_offload.pin_offloaded_experts(disk_model, pin=False, promote_non_experts=False)
+    expert_offload.unpin_offloaded_experts(disk_model)
+    assert not isinstance(exp0._hf_hook.weights_map, _OverlayWeightsMap)
+    assert torch.equal(_logits(disk_model, ids), ref_logits)
+
+    # 2) pin -> apply_edit (with WeightUndo) -> unpin -> forward must read edited weights!
+    expert_offload.pin_offloaded_experts(disk_model, pin=False, promote_non_experts=False)
+    direction = torch.randn(16, generator=torch.Generator().manual_seed(7))
+    direction = direction / direction.norm()
+    mods = find_edit_modules(disk_model, moe_experts="all")
+    undo = WeightUndo(model=disk_model)
+    apply_edit(
+        disk_model,
+        direction,
+        attn_alphas={0: 0.0, 1: 0.0},
+        mlp_alphas={0: 1.0, 1: 0.0},
+        attn_modules=[],
+        mlp_modules=[],
+        fused_modules=mods["fused"],
+        undo=undo,
+    )
+    edited_pinned_logits = _logits(disk_model, ids)
+    assert not torch.equal(edited_pinned_logits, ref_logits)
+
+    expert_offload.unpin_offloaded_experts(disk_model)
+    assert isinstance(exp0._hf_hook.weights_map, _OverlayWeightsMap)
+    assert dict.__contains__(exp0._hf_hook.weights_map, "down_proj")
+    # Unedited gate_up_proj must NOT be materialized into the overlay dict.
+    assert not dict.__contains__(exp0._hf_hook.weights_map, "gate_up_proj")
+    assert torch.equal(_logits(disk_model, ids), edited_pinned_logits)
+    assert not torch.equal(
+        edit_param(disk_model, "model.layers.0.mlp.experts.down_proj", hold=False),
+        state_dict["model.layers.0.mlp.experts.down_proj"],
+    )
+
+    # 3) Post-unpin undo.restore() updates the overlaid storage in-place back to base weights.
+    undo.restore()
+    assert torch.equal(_logits(disk_model, ids), ref_logits)
+
+    # 4) Re-pin -> `.data` mutation (does not bump `_version`) -> unpin -> forward sees edit ->
+    #    re-pin -> restore base -> unpin -> overlay evicted & unwrapped back to disk map!
+    expert_offload.pin_offloaded_experts(disk_model, pin=False, promote_non_experts=False)
+    exp0.down_proj.data.mul_(0.0)
+    zeroed_pinned_logits = _logits(disk_model, ids)
+    assert not torch.equal(zeroed_pinned_logits, ref_logits)
+    expert_offload.unpin_offloaded_experts(disk_model)
+    assert torch.equal(_logits(disk_model, ids), zeroed_pinned_logits)
+
+    expert_offload.pin_offloaded_experts(disk_model, pin=False, promote_non_experts=False)
+    # gate_up_proj was still unedited, so its binding stays disk-backed (`state is None`).
+    assert exp0._ablator_host_bindings["gate_up_proj"][0] is None
+    with torch.no_grad():
+        exp0.down_proj.copy_(state_dict["model.layers.0.mlp.experts.down_proj"])
+    expert_offload.unpin_offloaded_experts(disk_model)
+    assert not isinstance(exp0._hf_hook.weights_map, _OverlayWeightsMap)
+    assert torch.equal(_logits(disk_model, ids), ref_logits)
+
+
+@pytest.mark.parametrize("force_realloc", [False, True])
+def test_repin_edited_disk_overlay_preserves_weight_undo_bindings(tmp_path, monkeypatch, force_realloc):
+    """#1506: pin -> edit(WeightUndo) -> unpin -> re-pin -> undo.restore() -> unpin must restore the live weights
+    used by subsequent forwards both on zero-copy reuse and when re-pinning allocates a new aligned buffer."""
+    from accelerate.hooks import (
+        AlignDevicesHook,
+        add_hook_to_module,
+        attach_align_device_hook,
+    )
+    from accelerate.utils import OffloadedWeightsLoader, offload_state_dict
+
+    from ablator.edit.undo import WeightUndo, rebind_undo_storage
+    from ablator.edit.weights import _OverlayWeightsMap, apply_edit, find_edit_modules
+
+    ids = torch.randint(0, 64, (2, 4), generator=torch.Generator().manual_seed(1507))
+    plain = _tiny_moe()
+    ref_logits = _logits(plain, ids)
+
+    disk_model = _tiny_moe()
+    state_dict = {k: v.detach().to("cpu").clone() for k, v in disk_model.state_dict().items()}
+    offload_dir = tmp_path / f"disk_offload_{int(force_realloc)}"
+    index = offload_state_dict(offload_dir, state_dict)
+    loader = OffloadedWeightsLoader(save_folder=offload_dir, index=index)
+    add_hook_to_module(disk_model, AlignDevicesHook(io_same_device=True), append=True)
+    attach_align_device_hook(disk_model, execution_device=torch.device("cpu"), offload=True, weights_map=loader)
+
+    exp0 = disk_model.model.layers[0].mlp.experts
+    direction = torch.randn(16, generator=torch.Generator().manual_seed(11))
+    direction = direction / direction.norm()
+
+    expert_offload.pin_offloaded_experts(disk_model, pin=False, promote_non_experts=False)
+    mods = find_edit_modules(disk_model, moe_experts="all")
+    undo = WeightUndo(model=disk_model)
+    apply_edit(
+        disk_model,
+        direction,
+        attn_alphas={0: 0.0, 1: 0.0},
+        mlp_alphas={0: 1.0, 1: 0.0},
+        attn_modules=[],
+        mlp_modules=[],
+        fused_modules=mods["fused"],
+        undo=undo,
+    )
+    edited_logits = _logits(disk_model, ids)
+    assert not torch.equal(edited_logits, ref_logits)
+
+    expert_offload.unpin_offloaded_experts(disk_model)
+    assert isinstance(exp0._hf_hook.weights_map, _OverlayWeightsMap)
+    overlay_ptr = exp0._hf_hook.weights_map["down_proj"].data_ptr()
+
+    real_alloc = expert_offload.allocate_aligned_pinned_rows
+
+    def _force_new_aligned(tensor, *, pin=True, align_bytes=expert_offload.PINNED_ROW_ALIGN_BYTES):
+        # Copy into a freshly allocated unaligned view so real_alloc allocates a brand-new 4 KiB-aligned buffer.
+        t_cpu = tensor.detach().to("cpu").contiguous()
+        nbytes = t_cpu.numel() * t_cpu.element_size()
+        raw = torch.empty(nbytes + align_bytes + 64, dtype=torch.uint8)
+        off = 16 if (int(raw.data_ptr()) % align_bytes) == 0 else 0
+        if (int(raw.data_ptr()) + off) % align_bytes == 0:
+            off += 16
+        unaligned = raw[off : off + nbytes].view(t_cpu.dtype).view(t_cpu.shape)
+        unaligned.copy_(t_cpu)
+        return real_alloc(unaligned, pin=pin, align_bytes=align_bytes)
+
+    if force_realloc:
+        monkeypatch.setattr(expert_offload, "allocate_aligned_pinned_rows", _force_new_aligned)
+
+        # Also verify rollback restores WeightUndo bindings if pin_offloaded_experts fails mid-way.
+        monkeypatch.setattr(
+            expert_offload,
+            "enable_moe_suika_offload",
+            lambda *a, **k: (_ for _ in ()).throw(RuntimeError("simulated suika failure")),
+        )
+        with pytest.raises(RuntimeError, match="simulated suika failure"):
+            expert_offload.pin_offloaded_experts(
+                disk_model, pin=False, promote_non_experts=False, moe_suika=True, phase="phase4"
+            )
+        assert exp0._hf_hook.weights_map["down_proj"].data_ptr() == overlay_ptr
+        assert all(
+            e["target"].untyped_storage().data_ptr() == exp0._hf_hook.weights_map["down_proj"].untyped_storage().data_ptr()
+            for e in undo._entries
+        )
+
+    expert_offload.pin_offloaded_experts(disk_model, pin=False, promote_non_experts=False)
+    if force_realloc:
+        assert exp0.down_proj.data_ptr() != overlay_ptr
+    else:
+        assert exp0.down_proj.data_ptr() == overlay_ptr
+    assert torch.equal(_logits(disk_model, ids), edited_logits)
+
+    # Restore while re-pinned must update the active storage used by subsequent forwards.
+    undo.restore()
+    assert torch.equal(_logits(disk_model, ids), ref_logits)
+
+    # Unpinning after restore evicts the reverted entry and unwraps the overlay back to disk `.base`.
+    expert_offload.unpin_offloaded_experts(disk_model)
+    assert not isinstance(exp0._hf_hook.weights_map, _OverlayWeightsMap)
+    assert torch.equal(_logits(disk_model, ids), ref_logits)
+
+    if not force_realloc:
+        # Direct unit checks: non-contiguous strided views & non-zero offsets rebind cleanly while out-of-span
+        # sibling views sharing the same backing storage remain untouched.
+        raw_old = torch.empty(4096 + 256, dtype=torch.uint8)
+        old_base = raw_old[32 : 32 + 256].view(torch.float32).view(2, 4, 8)
+        old_base.copy_(torch.arange(64, dtype=torch.float32).view(2, 4, 8))
+        sibling_outside = raw_old[32 + 256 : 32 + 320].view(torch.float32).view(16)
+        sibling_outside.fill_(9.0)
+
+        raw_new = torch.empty(4096 + 256, dtype=torch.uint8)
+        new_base = raw_new[64 : 64 + 256].view(torch.float32).view(2, 4, 8)
+        new_base.copy_(old_base)
+
+        u = WeightUndo()
+        strided_view = old_base.moveaxis(1, 0)[2]
+        u.hold(strided_view)
+        u.hold(sibling_outside)
+        strided_view.fill_(-1.0)
+        new_base[:, 2, :].fill_(-1.0)
+        sibling_outside.fill_(-2.0)
+
+        assert rebind_undo_storage(old_base, new_base) == 1
+        u.restore()
+        assert torch.equal(new_base[:, 2, :], torch.arange(64, dtype=torch.float32).view(2, 4, 8)[:, 2, :])
+        assert torch.all(sibling_outside == 9.0)
+
+        # Zero-copy reuse for already-aligned pinned tensors + mode toggle reallocation when CUDA is available.
+        if torch.cuda.is_available():
+            pinned_t, meta_p = real_alloc(torch.randn(4, 16, 16, dtype=torch.bfloat16), pin=True)
+            assert meta_p["pinned"] is True and meta_p["base_aligned"] is True
+            reused_p, _ = real_alloc(pinned_t, pin=True)
+            assert reused_p.data_ptr() == pinned_t.data_ptr()
+            pageable_t, meta_pg = real_alloc(pinned_t, pin=False)
+            assert meta_pg["pinned"] is False
+            assert pageable_t.data_ptr() != pinned_t.data_ptr()
+            assert torch.equal(pageable_t, pinned_t)
+
+
+def test_routed_forward_zero_picked_short_circuits_without_full_expert_allocation(monkeypatch):
+    """#1506: when n_picked == 0 (empty batch or all-masked routing), _routed_forward returns exact zeros
+    without allocating full (num_experts, ...) buffers."""
+    hooked = _tiny_moe()
+    cpu_offload(hooked, execution_device=torch.device("cpu"))
+    expert_offload.pin_offloaded_experts(hooked, max_staging_bytes=0)
+    experts = hooked.model.layers[0].mlp.experts
+    num_experts = experts.num_experts
+
+    real_empty = expert_offload.torch.empty
+    real_zeros = expert_offload.torch.zeros
+
+    def _forbid_full_expert_alloc(fn):
+        def _wrapped(*args, **kwargs):
+            shape = args[0] if args and isinstance(args[0], (tuple, list)) else args
+            if shape and isinstance(shape[0], int) and shape[0] == num_experts and len(shape) >= 2:
+                raise AssertionError(f"Unexpected full-expert allocation of shape {tuple(shape)} when n_picked==0")
+            return fn(*args, **kwargs)
+        return _wrapped
+
+    monkeypatch.setattr(expert_offload.torch, "empty", _forbid_full_expert_alloc(real_empty))
+    monkeypatch.setattr(expert_offload.torch, "zeros", _forbid_full_expert_alloc(real_zeros))
+
+    with torch.no_grad():
+        # 1) Zero-length token batch
+        h_empty = torch.empty(0, 16, dtype=torch.bfloat16)
+        out_empty = experts(
+            h_empty,
+            torch.empty(0, 2, dtype=torch.long),
+            torch.empty(0, 2, dtype=torch.bfloat16),
+        )
+        assert out_empty.shape == (0, 16)
+        assert out_empty.dtype == torch.bfloat16
+        assert out_empty.device.type == "cpu"
+
+        # 2) All-sentinel (count) routing
+        h_masked = torch.randn(3, 16, dtype=torch.float32)
+        out_masked = experts(
+            h_masked,
+            torch.full((3, 2), num_experts, dtype=torch.long),
+            torch.ones(3, 2, dtype=torch.float32),
+        )
+        assert out_masked.shape == (3, 16)
+        assert out_masked.dtype == torch.float32
+        assert torch.equal(out_masked, torch.zeros_like(h_masked))
+
+        # 3) All-negative masked routing
+        out_neg = experts(
+            h_masked[:2],
+            torch.full((2, 2), -1, dtype=torch.long),
+            torch.ones(2, 2, dtype=torch.float32),
+        )
+        assert out_neg.shape == (2, 16)
+        assert torch.equal(out_neg, torch.zeros_like(h_masked[:2]))
+
+    assert experts.num_experts == num_experts
+    assert experts._ablator_execution_paths.get("zero_picked", 0) == 3

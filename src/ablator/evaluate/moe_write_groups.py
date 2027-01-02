@@ -429,8 +429,11 @@ def apply_write_group_subset(
             # Validate post-norm exactness & gain divisibility before registering any hook
             for name in active_attn:
                 layer = _layer_index(name)
+                alpha = float(attn_alphas.get(layer, 0.0))
+                if alpha == 0.0:
+                    continue
                 refuse_not_exact(
-                    gammas, "attn", layer, float(attn_alphas.get(layer, 0.0)),
+                    gammas, "attn", layer, alpha,
                     post_norm_mode=post_norm_mode,
                     post_norm_ridge_factor=post_norm_ridge_factor,
                     post_norm_max_condition=post_norm_max_condition,
@@ -438,8 +441,11 @@ def apply_write_group_subset(
                 )
             for name in active_mlp:
                 layer = _layer_index(name)
+                alpha = float(mlp_alphas.get(layer, 0.0))
+                if alpha == 0.0:
+                    continue
                 refuse_not_exact(
-                    gammas, "mlp", layer, float(mlp_alphas.get(layer, 0.0)),
+                    gammas, "mlp", layer, alpha,
                     post_norm_mode=post_norm_mode,
                     post_norm_ridge_factor=post_norm_ridge_factor,
                     post_norm_max_condition=post_norm_max_condition,
