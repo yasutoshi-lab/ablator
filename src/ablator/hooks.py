@@ -108,6 +108,26 @@ def _constant_injection_delta(
     return alpha * (scale_local @ r_local)
 
 
+def _gated_constant_injection_delta(
+    r_local: torch.Tensor,
+    alpha: float,
+    scale_local: torch.Tensor | None,
+    gate: torch.Tensor,
+) -> torch.Tensor:
+    """Compute per-position gated constant-vector shift for ``operation='inject'`` (issues #387, #1518)."""
+    gate_f = gate.to(dtype=r_local.dtype)
+    if r_local.dim() == 1:
+        return gate_f.unsqueeze(-1) * _constant_injection_delta(r_local, alpha, scale_local)
+    # 2D basis (k, H)
+    if scale_local is None:
+        per_row_delta = alpha * r_local
+    elif scale_local.dim() == 0:
+        per_row_delta = alpha * scale_local * r_local
+    else:
+        per_row_delta = alpha * scale_local.unsqueeze(-1) * r_local
+    return gate_f @ per_row_delta
+
+
 def _validate_reference_point(reference_point: torch.Tensor | None, direction: torch.Tensor) -> torch.Tensor | None:
     """Validate an optional ACE/RDA reference point (mu_safe) against the hook direction (issue #1122)."""
     if reference_point is None:
@@ -446,9 +466,8 @@ class AblationHook:
             row_side = r_local * g_local if g_local is not None else r_local
             if self.operation == "inject" and r_local.dim() != 0:
                 # Constant-vector activation addition on the input side: z + alpha * c * (g * r), matching
-                # `_make_hook`'s constant-injection semantics (issues #387, #1518).
-                if alpha == 0.0:
-                    return inputs
+                # `_make_hook`'s constant-injection semantics and applying clamp observation/gating when a clamp
+                # is attached (issues #387, #1518).
                 if scale is not None:
                     scale_local = scale_by_dev.get(dev)
                     if scale_local is None:
@@ -456,7 +475,41 @@ class AblationHook:
                         scale_by_dev[dev] = scale_local
                 else:
                     scale_local = None
-                delta = _constant_injection_delta(row_side, alpha, scale_local)
+                if self.clamp is None:
+                    if alpha == 0.0:
+                        return inputs
+                    delta = _constant_injection_delta(row_side, alpha, scale_local)
+                    return ((x32 + delta).to(x.dtype), *inputs[1:])
+                if ref is not None:
+                    ref_local = ref_by_dev.get(dev)
+                    if ref_local is None:
+                        ref_local = ref.to(dev)
+                        ref_by_dev[dev] = ref_local
+                else:
+                    ref_local = None
+                inv = safe_gain(g_local) if g_local is not None else None
+                read_on = x32 / inv if inv is not None else x32
+                if ref_local is not None:
+                    read_on = read_on - ref_local
+                component = (read_on @ r_local.T) if r_local.dim() == 2 else (read_on @ r_local)
+                sizes = component_rows(component.abs(),
+                                       basis_rows=int(r_local.shape[0]) if r_local.dim() == 2 else 1,
+                                       has_batch=x.dim() >= 2)
+                key = self._module_key(module_name, layer)
+                self.clamp.observe_components(int(layer), component, module_key=key)
+                taken = self.clamp.take(int(layer), component, module_key=key)
+                changed = self.clamp.mask(sizes,
+                                          is_prefill=(int(sizes.shape[1]) > 1) or None,
+                                          module_key=key)
+                level_gate = (
+                    (taken > 0).to(x32.dtype)
+                    if self.clamp.projection_form == "clamped" and not self.clamp.measuring
+                    else torch.ones_like(component, dtype=x32.dtype)
+                )
+                gate = apply_change(level_gate, changed)
+                if alpha == 0.0:
+                    return inputs
+                delta = _gated_constant_injection_delta(row_side, alpha, scale_local, gate)
                 return ((x32 + delta).to(x.dtype), *inputs[1:])
             if ref is not None:
                 ref_local = ref_by_dev.get(dev)
