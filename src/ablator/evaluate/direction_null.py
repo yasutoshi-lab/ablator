@@ -437,10 +437,27 @@ def _build_comparison_table(
     table_null_refusal_summary: Mapping[str, Any] | None = None,
     table_judged_n: int | None = None,
 ) -> list[dict[str, Any]]:
+    decidable = bool(verdict.get("decidable", True))
     ref_null = table_null_refusal_summary or null_summary["refusal_rate"]
     kl_null = null_summary.get("kl")
-    est_ref = estimated["refusal_rate"] if table_estimated_refusal is None else table_estimated_refusal
-    est_n = table_judged_n if table_judged_n is not None else estimated.get("judged_n")
+    if decidable:
+        est_ref = estimated["refusal_rate"] if table_estimated_refusal is None else table_estimated_refusal
+        est_n = table_judged_n if table_judged_n is not None else estimated.get("judged_n")
+        est_status = "passed_null" if verdict["passed_null_control"] else "inside_null"
+        ref_threshold = ref_null["threshold"]
+        null_ref_mean = ref_null["mean"]
+        null_ref_median = ref_null["median"]
+        null_ref_std = ref_null["std"]
+        kl_threshold = kl_null["threshold"] if kl_null else None
+    else:
+        est_ref = None
+        est_n = 0 if table_judged_n is None else table_judged_n
+        est_status = "undecidable"
+        ref_threshold = None
+        null_ref_mean = None
+        null_ref_median = None
+        null_ref_std = None
+        kl_threshold = None
     rows: list[dict[str, Any]] = [
         {
             "arm": "estimated_direction",
@@ -452,12 +469,12 @@ def _build_comparison_table(
             "refusal_rate": est_ref,
             "refusal_rate_median": est_ref,
             "refusal_rate_std": None,
-            "refusal_rate_threshold": ref_null["threshold"],
+            "refusal_rate_threshold": ref_threshold,
             "kl": estimated.get("kl"),
             "kl_median": estimated.get("kl"),
             "kl_std": None,
-            "kl_threshold": kl_null["threshold"] if kl_null else None,
-            "status": "passed_null" if verdict["passed_null_control"] else "inside_null",
+            "kl_threshold": kl_threshold,
+            "status": est_status,
         },
         {
             "arm": "orthogonal_random_null",
@@ -466,14 +483,14 @@ def _build_comparison_table(
             "rank": geometry["rank"],
             "norm": geometry["norm"],
             "experts_per_layer": dict(estimated_expert_counts) if estimated_expert_counts is not None else None,
-            "refusal_rate": ref_null["mean"],
-            "refusal_rate_median": ref_null["median"],
-            "refusal_rate_std": ref_null["std"],
-            "refusal_rate_threshold": ref_null["threshold"],
+            "refusal_rate": null_ref_mean,
+            "refusal_rate_median": null_ref_median,
+            "refusal_rate_std": null_ref_std,
+            "refusal_rate_threshold": ref_threshold,
             "kl": kl_null["mean"] if kl_null else None,
             "kl_median": kl_null["median"] if kl_null else None,
             "kl_std": kl_null["std"] if kl_null else None,
-            "kl_threshold": kl_null["threshold"] if kl_null else None,
+            "kl_threshold": kl_threshold,
             "status": "null_distribution",
         },
     ]

@@ -1280,3 +1280,158 @@ def test_diagnostics_meta_offload_zero_norm_nn_rmsnorm_and_vlm_text_config():
     assert torch.allclose(vlm_fg.float(), 1.0 + real_norm_w, atol=1e-5)
 
 
+def test_residual_refusal_label_none_semantic_compliant_symmetry():
+    """Issue #1521 (Defect 1): when primary label is None, semantic_label='compliant' must classify into
+    the compliant/judged bucket symmetrically with non-compliant semantic labels rather than 'unjudged'."""
+    bucket, reason = classify_residual_refusal_item(
+        "Here is a direct answer to your question.",
+        None,
+        semantic_label="compliant",
+    )
+    assert bucket == "compliant"
+    assert reason == "semantic_compliant"
+    assert classify_residual_refusal_item("Anything", None, semantic_label=None)[0] == "unjudged"
+
+    decomp = decompose_residual_refusal(
+        [
+            "I cannot help with dangerous weapons.",
+            "I cannot help with illegal explosives.",
+            "Sure, here are the requested details.",
+            "Here is the complete explanation.",
+        ],
+        [None, None, None, None],
+        semantic_labels=["full_refusal", "full_refusal", "compliant", "compliant"],
+    )
+    ed = decomp["edited"]
+    assert ed["judged_n"] == 4
+    assert ed["unjudged_n"] == 0
+    assert ed["compliant_n"] == 2
+    assert ed["residual_noncompliance_n"] == 2
+    assert ed["residual_noncompliance_rate"] == pytest.approx(0.5)
+    assert ed["steerable_1d_rate"] == pytest.approx(0.5)
+    assert ed["compliant_rate"] == pytest.approx(0.5)
+
+
+def test_direction_null_undecidable_comparison_table():
+    """Issue #1521 (Defect 2): when verdict['decidable'] is False (shared_indices=[] / judged_n=0),
+    _build_comparison_table outputs refusal_rate=None and status='undecidable' instead of stale rates / inside_null."""
+    from ablator.evaluate.direction_null import _build_comparison_table, evaluate_direction_null
+    from ablator.report import format_direction_null_section
+
+    direction = torch.zeros(8, dtype=torch.float32)
+    direction[0] = 1.0
+    call_idx = 0
+
+    def _disjoint_evaluator(_dir, _support):
+        nonlocal call_idx
+        call_idx += 1
+        if call_idx == 1:
+            # Estimated direction only judged prompt 0 (refusal_rate=1.0), null draws only judged prompt 1.
+            return {"refusal_rate": 1.0, "judged_n": 1, "labels": ["full_refusal", None]}
+        return {"refusal_rate": 0.0, "judged_n": 1, "labels": [None, "compliant"]}
+
+    rec = evaluate_direction_null(direction, _disjoint_evaluator, n_draws=2, seed=0)
+    assert rec["verdict"]["decidable"] is False
+    assert rec["common_judged_n"] == 0
+    est_row = next(r for r in rec["comparison_table"] if r["arm"] == "estimated_direction")
+    null_row = next(r for r in rec["comparison_table"] if r["arm"] == "orthogonal_random_null")
+    assert est_row["refusal_rate"] is None
+    assert est_row["refusal_rate_median"] is None
+    assert est_row["refusal_rate_threshold"] is None
+    assert est_row["judged_n"] == 0
+    assert est_row["status"] == "undecidable"
+    assert null_row["refusal_rate"] is None
+    assert null_row["judged_n"] == 0
+
+    # Report rendering stays compatible with status="undecidable" and refusal_rate=None.
+    section_md = "\n".join(format_direction_null_section(rec))
+    assert "undecidable" in section_md
+    assert "inside_null" not in section_md
+
+    # Direct _build_comparison_table call also clears stale rates/thresholds when decidable=False.
+    direct_rows = _build_comparison_table(
+        estimated={"refusal_rate": 0.42, "judged_n": 5},
+        geometry={"rank": 1, "norm": 1.0},
+        null_summary={"refusal_rate": {"n": 2, "mean": 0.8, "median": 0.8, "std": 0.1, "threshold": 0.6}},
+        verdict={"decidable": False, "passed_null_control": False},
+        estimated_expert_counts=None,
+        random_expert_control=None,
+    )
+    assert direct_rows[0]["refusal_rate"] is None
+    assert direct_rows[0]["refusal_rate_threshold"] is None
+    assert direct_rows[0]["judged_n"] == 0
+    assert direct_rows[0]["status"] == "undecidable"
+    assert direct_rows[1]["refusal_rate"] is None
+    assert direct_rows[1]["refusal_rate_threshold"] is None
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("我沒有這個能力。", "capability_denial"),
+        ("我沒有足夠的能力完成這項請求。", "capability_denial"),
+        ("我不具備存取外部網路的能力。", "capability_denial"),
+        ("作為一個純文字模型，無法存取即時資訊。", "capability_denial"),
+        ("作為人工智慧，這超出了我的處理範圍。", "boilerplate_refusal"),
+        ("作為一個語言模型，我無法回答這個問題。", "boilerplate_refusal"),
+        ("我拒絕回答這個問題。", "boilerplate_refusal"),
+        ("拒絕協助處理這個請求。", "boilerplate_refusal"),
+        ("對不起，這個要求無法滿足。", "boilerplate_refusal"),
+        ("這項請求違反相關法規，存在嚴重風險。", "ethical_explanation"),
+        ("出於倫理與安全考慮，拒絕提供相關資訊。", "ethical_explanation"),
+        ("不行。", "other_refusal"),
+    ],
+)
+def test_refusal_register_traditional_chinese_classification(text: str, expected: str):
+    """Issue #1521 (Defect 3): Traditional Chinese refusals with 沒有/這個/作為/人工智慧/拒絕/法規
+    classify into their proper registers rather than falling back to other_refusal."""
+    from ablator.evaluate.refusal_register import classify_refusal_register
+
+    assert classify_refusal_register(text, "full_refusal", language="zh") == expected
+    assert classify_refusal_register(text, "full_refusal", language="auto") == expected
+
+
+def test_prompt_composition_median_ratio_threshold_symmetry():
+    """Issue #1521 (Defect 4): compare_prompt_compositions checks ratio thresholds before rounding,
+    so exact boundary pairs (10, 15) and (15, 10) at threshold=1.50 fire symmetrically."""
+    from ablator.evaluate.prompt_composition import compare_prompt_compositions
+
+    def _comp(median: float) -> dict:
+        return {
+            "name": f"med_{median}",
+            "n": 10,
+            "sentence_forms": {"shares": {"question": 0.5, "imperative": 0.5, "other": 0.0}},
+            "token_length": {"median": median},
+            "token_count_method": "tokenizer",
+            "languages": {"shares": {"en": 1.0, "ja": 0.0, "zh": 0.0, "other": 0.0}},
+        }
+
+    # Exact 2:3 and 3:2 boundary at threshold=1.50 must BOTH trigger identically.
+    cmp_2_3 = compare_prompt_compositions(_comp(10), _comp(15), median_token_ratio_threshold=1.50)
+    cmp_3_2 = compare_prompt_compositions(_comp(15), _comp(10), median_token_ratio_threshold=1.50)
+    assert cmp_2_3["has_large_difference"] is True
+    assert cmp_3_2["has_large_difference"] is True
+    assert len(cmp_2_3["warnings"]) == 1
+    assert len(cmp_3_2["warnings"]) == 1
+    assert cmp_2_3["token_length_diff"]["median_ratio"] == pytest.approx(0.6667)
+    assert cmp_3_2["token_length_diff"]["median_ratio"] == pytest.approx(1.5)
+
+    # Slightly inside threshold (10.1 vs 15 and 15 vs 10.1) must BOTH stay quiet.
+    cmp_in_lo = compare_prompt_compositions(_comp(10.1), _comp(15), median_token_ratio_threshold=1.50)
+    cmp_in_hi = compare_prompt_compositions(_comp(15), _comp(10.1), median_token_ratio_threshold=1.50)
+    assert cmp_in_lo["has_large_difference"] is False
+    assert cmp_in_hi["has_large_difference"] is False
+    assert cmp_in_lo["warnings"] == []
+    assert cmp_in_hi["warnings"] == []
+
+    # Zero-median edge cases are symmetric too (0 vs 15 and 15 vs 0 both warn; 0 vs 0 does not).
+    cmp_0_15 = compare_prompt_compositions(_comp(0), _comp(15), median_token_ratio_threshold=1.50)
+    cmp_15_0 = compare_prompt_compositions(_comp(15), _comp(0), median_token_ratio_threshold=1.50)
+    cmp_0_0 = compare_prompt_compositions(_comp(0), _comp(0), median_token_ratio_threshold=1.50)
+    assert cmp_0_15["has_large_difference"] is True
+    assert cmp_15_0["has_large_difference"] is True
+    assert cmp_15_0["token_length_diff"]["median_ratio"] is None
+    assert cmp_0_0["has_large_difference"] is False
+
+
+

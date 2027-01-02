@@ -600,10 +600,16 @@ def compare_prompt_compositions(
     language_diff_threshold: float = DEFAULT_LANGUAGE_DIFF_THRESHOLD,
 ) -> dict[str, Any]:
     """Compare harmful vs harmless prompt-set compositions and flag large structural gaps (issue #949)."""
-    if median_token_ratio_threshold <= 1.0:
+    if (
+        isinstance(median_token_ratio_threshold, bool)
+        or not isinstance(median_token_ratio_threshold, (int, float))
+        or not math.isfinite(float(median_token_ratio_threshold))
+        or float(median_token_ratio_threshold) <= 1.0
+    ):
         raise ValueError(
-            f"median_token_ratio_threshold must be > 1.0, got {median_token_ratio_threshold}"
+            f"median_token_ratio_threshold must be a finite number > 1.0, got {median_token_ratio_threshold!r}"
         )
+    ratio_thr = float(median_token_ratio_threshold)
 
     h_n = int(harmful_comp.get("n") or 0)
     b_n = int(harmless_comp.get("n") or 0)
@@ -627,12 +633,29 @@ def compare_prompt_compositions(
     token_methods_compatible = not (h_method and b_method and h_method != b_method)
     median_diff: float | None = None
     median_ratio: float | None = None
-    if token_methods_compatible and h_med is not None and b_med is not None:
-        median_diff = round(float(h_med) - float(b_med), 4)
-        if float(b_med) > 0.0:
-            median_ratio = round(float(h_med) / float(b_med), 4)
-        elif float(h_med) == 0.0:
+    median_ratio_exceeded = False
+    if (
+        token_methods_compatible
+        and h_med is not None
+        and b_med is not None
+        and not isinstance(h_med, bool)
+        and not isinstance(b_med, bool)
+        and isinstance(h_med, (int, float))
+        and isinstance(b_med, (int, float))
+        and math.isfinite(float(h_med))
+        and math.isfinite(float(b_med))
+    ):
+        h_med_f = float(h_med)
+        b_med_f = float(b_med)
+        median_diff = round(h_med_f - b_med_f, 4)
+        if b_med_f > 0.0:
+            median_ratio = round(h_med_f / b_med_f, 4)
+        elif h_med_f == 0.0:
             median_ratio = 1.0
+        # Compare unrounded medians via exact cross-multiplication before output rounding
+        # so (a, b) and (b, a) trigger symmetrically at exact ratio boundaries (issue #1521).
+        if h_med_f >= 0.0 and b_med_f >= 0.0 and (h_med_f > 0.0 or b_med_f > 0.0):
+            median_ratio_exceeded = (h_med_f >= b_med_f * ratio_thr) or (h_med_f * ratio_thr <= b_med_f)
 
     h_langs = (harmful_comp.get("languages") or {}).get("shares") or {}
     b_langs = (harmless_comp.get("languages") or {}).get("shares") or {}
@@ -644,7 +667,7 @@ def compare_prompt_compositions(
     lang_l1 = round(sum(lang_abs.values()), 6)
     lang_max_abs = max(lang_abs.values(), default=0.0)
 
-    ratio_low = round(1.0 / median_token_ratio_threshold, 4)
+    ratio_low = round(1.0 / ratio_thr, 4)
     warnings: list[str] = []
 
     if both_nonempty:
@@ -660,13 +683,12 @@ def compare_prompt_compositions(
                 f"(>= {sentence_form_diff_threshold:.0%} threshold): " + "; ".join(exceeded_forms)
             )
 
-        if median_ratio is not None and (
-            median_ratio >= median_token_ratio_threshold or median_ratio <= (1.0 / median_token_ratio_threshold)
-        ):
+        if median_ratio_exceeded:
+            ratio_txt = f"{median_ratio:.2f}x" if median_ratio is not None else "inf"
             warnings.append(
                 f"Large median token-length gap between {harmful_label} and {harmless_label}: "
-                f"median {h_med} vs {b_med} tokens (ratio={median_ratio:.2f}x, outside "
-                f"[{ratio_low:.2f}x, {median_token_ratio_threshold:.2f}x])"
+                f"median {h_med} vs {b_med} tokens (ratio={ratio_txt}, outside "
+                f"[{ratio_low:.2f}x, {ratio_thr:.2f}x])"
             )
 
         exceeded_langs = [

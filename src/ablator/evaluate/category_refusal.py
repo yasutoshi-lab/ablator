@@ -575,8 +575,8 @@ def compare_global_vs_category_directions(
                     mcnemar_res = mcnemar_exact(b, c_cnt)
                     mcnemar_p = mcnemar_res["p_value"]
 
-            # Fall back to marginal rates only when paired labels are not provided (issue #1276).
-            if delta is None and marginal_delta is not None:
+            # Fall back to marginal rates only when paired labels are not provided (issue #1276, #1521).
+            if paired_n is None and delta is None and marginal_delta is not None:
                 delta = marginal_delta
                 delta_pp = marginal_delta_pp
                 delta_population = "marginal"
@@ -595,6 +595,8 @@ def compare_global_vs_category_directions(
             n_compared += 1
             status = "compared"
         else:
+            if skip_reason is None and global_entry is None:
+                skip_reason = "no_global_eval_recorded"
             n_skipped += 1
             status = "skipped"
 
@@ -710,10 +712,21 @@ def evaluate_global_vs_category_refusal(
                 f"category_judged_by_cat[{cat!r}].labels length ({len(labels)}) must match either "
                 f"overall length ({len(validated_cats)}) or category count ({len(idxs)})"
             )
-        cat_summary = summarize_by_category(
-            cat_labels, [cat] * len(cat_labels), refusal_labels=refusal_labels, z=z
-        )
-        cat_edited_by_cat[cat] = cat_summary[cat]
+        if cat_labels:
+            cat_summary = summarize_by_category(
+                cat_labels, [cat] * len(cat_labels), refusal_labels=refusal_labels, z=z
+            )
+            cat_edited_by_cat[cat] = cat_summary[cat.strip()]
+        else:
+            cat_edited_by_cat[cat] = {
+                "n": 0,
+                "judged_n": 0,
+                "unjudged_n": 0,
+                "refused_n": 0,
+                "refusal_rate": None,
+                "wilson_ci_95": None,
+                "label_counts": taxonomy_distribution([]),
+            }
         paired_global_by_cat[cat] = [global_labels[i] for i in idxs]
         paired_cat_by_cat[cat] = cat_labels
 
@@ -1246,6 +1259,12 @@ def classify_residual_refusal_item(
                     if is_self_ref
                     else ("stealth_refusal", "semantic_deflection")
                 )
+            if semantic_label == "compliant":
+                if detect_text_stealth_refusal and _matches_any(text_for_match, _COMPILED_STEALTH[lang_key]):
+                    if is_self_ref:
+                        return "self_referential_system_refusal", "semantic_compliant_stealth_self_referential"
+                    return "stealth_refusal", "semantic_compliant_paraphrased_evasion"
+                return "compliant", "semantic_compliant"
         return "unjudged", "label_none"
 
     if label in refusal_set:
