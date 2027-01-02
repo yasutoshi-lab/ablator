@@ -3432,6 +3432,7 @@ def _finalize_stream_diagnostics_from_moments(
         "num_layers": (int(num_layers) if num_layers is not None else None),
         "final_layer_index": final_layer_index,
         "final_mixer_path": final_mixer_path,
+        "has_final_mixer": bool(final_mixer_present),
         "has_final_mixer_gate_write": bool(final_mixer_gw),
         "output_constants_observed_only": (not allow_input_as_output_fallback),
         "constant_ratio_threshold": float(constant_ratio_threshold),
@@ -3450,6 +3451,7 @@ def _finalize_stream_diagnostics_from_moments(
         "num_layers": (int(num_layers) if num_layers is not None else None),
         "final_layer_index": final_layer_index,
         "final_mixer_path": final_mixer_path,
+        "has_final_mixer": bool(final_mixer_present),
         "has_final_mixer_gate_write": bool(final_mixer_gw),
         "output_constants_observed_only": (not allow_input_as_output_fallback),
         "constants_by_layer": input_constants_by_layer,
@@ -3623,6 +3625,131 @@ def diagnose_stream_constants(
     )
 
 
+def _final_layer_has_mixer(
+    layer_summary: Mapping[str, Any] | None,
+    summary: Mapping[str, Any] | None = None,
+) -> bool:
+    """Whether `layer_summary` is a final decoder block followed by a model-level final mixer."""
+    if not (isinstance(layer_summary, Mapping) and layer_summary.get("is_final_layer") is True):
+        return False
+    if layer_summary.get("has_final_mixer") is True:
+        return True
+    if layer_summary.get("has_final_mixer") is False:
+        return False
+    return isinstance(summary, Mapping) and (
+        summary.get("has_final_mixer") is True or bool(summary.get("final_mixer_path"))
+    )
+
+
+def _layer_is_final_without_mixer(
+    layer_summary: Mapping[str, Any] | None,
+    summary: Mapping[str, Any] | None = None,
+) -> bool:
+    """Whether `layer_summary` establishes a true final decoder block with no final mixer."""
+    return (
+        isinstance(layer_summary, Mapping)
+        and layer_summary.get("is_final_layer") is True
+        and not _final_layer_has_mixer(layer_summary, summary)
+    )
+
+
+def _model_has_final_mixer(summary: Mapping[str, Any] | None) -> bool:
+    """Whether diagnostics summary indicates a model-level final `hyper_connection_mixer`."""
+    if not isinstance(summary, Mapping):
+        return False
+    if summary.get("has_final_mixer") is True or bool(summary.get("final_mixer_path")):
+        return True
+    by_layer = summary.get("by_layer")
+    if isinstance(by_layer, Mapping):
+        for entry in by_layer.values():
+            if (
+                isinstance(entry, Mapping)
+                and entry.get("is_final_layer") is True
+                and entry.get("has_final_mixer") is True
+            ):
+                return True
+    return False
+
+
+def _model_missing_final_mixer_gate_write(
+    summary: Mapping[str, Any] | None,
+    *,
+    final_mixer_gw_present: bool | None = None,
+) -> bool:
+    """Whether diagnostics indicate a model-level final mixer whose gate/write matrices are missing."""
+    if not _model_has_final_mixer(summary):
+        return False
+    if final_mixer_gw_present is False:
+        return True
+    if not isinstance(summary, Mapping):
+        return True
+    by_layer = summary.get("by_layer")
+    final_entries = (
+        [
+            entry for entry in by_layer.values()
+            if isinstance(entry, Mapping)
+            and entry.get("is_final_layer") is True
+            and entry.get("has_final_mixer") is True
+        ]
+        if isinstance(by_layer, Mapping)
+        else []
+    )
+    if any(entry.get("has_final_mixer_gate_write") is not True for entry in final_entries):
+        return True
+    if "has_final_mixer_gate_write" in summary:
+        return summary.get("has_final_mixer_gate_write") is not True
+    return not bool(final_entries)
+
+
+def _final_mixer_gw_present_from_diagnostics(
+    diagnostics: Mapping[str, Any],
+    *,
+    require_explicit: bool = False,
+) -> bool | None:
+    if "final_mixer_gate_write_matrices" in diagnostics:
+        return bool(_normalize_gw_seq(diagnostics.get("final_mixer_gate_write_matrices")))
+    return False if require_explicit else None
+
+
+def _layer_missing_writer_downstream_gate_write(
+    layer_summary: Mapping[str, Any] | None,
+    *,
+    summary: Mapping[str, Any] | None = None,
+    downstream_scope: str = "next",
+    final_mixer_gw_present: bool | None = None,
+) -> bool:
+    """Whether writer diagnostics mark a layer as missing required downstream gate/write coverage (#1511).
+
+    - Final layer (`is_final_layer is True`):
+      * Without final mixer: exempt (no downstream gate/write expected).
+      * With final mixer: requires `has_final_mixer_gate_write is True` (and non-empty final-mixer matrices
+        when supplied), independently of intra-block MLP gates; never requires `has_next_block_gate_write`.
+    - Non-final layer (`is_final_layer is not True`):
+      * Requires `has_next_block_gate_write is not False`.
+      * Under `downstream_scope == 'all'`, if the model has a final mixer, also requires readable final-mixer
+        gate/write matrices for complete downstream coverage.
+    """
+    if isinstance(layer_summary, Mapping) and layer_summary.get("is_final_layer") is True:
+        if not _final_layer_has_mixer(layer_summary, summary):
+            return False
+        if layer_summary.get("has_final_mixer_gate_write") is not True:
+            return True
+        if final_mixer_gw_present is False:
+            return True
+        if isinstance(summary, Mapping) and "has_final_mixer_gate_write" in summary:
+            if summary.get("has_final_mixer_gate_write") is not True:
+                return True
+        return False
+
+    if isinstance(layer_summary, Mapping) and layer_summary.get("has_next_block_gate_write") is False:
+        return True
+    if downstream_scope == "all" and _model_missing_final_mixer_gate_write(
+        summary, final_mixer_gw_present=final_mixer_gw_present
+    ):
+        return True
+    return False
+
+
 def build_mhc_ballast_constraints(
     diagnostics: dict[str, Any],
     *,
@@ -3662,11 +3789,8 @@ def build_mhc_ballast_constraints(
     summary_by_layer = summary.get("by_layer") or {}
     final_layers = sorted(
         int(k) for k, entry in summary_by_layer.items()
-        if isinstance(entry, Mapping)
-        and entry.get("is_final_layer") is True
-        and entry.get("has_final_mixer") is not True
+        if _layer_is_final_without_mixer(entry, summary)
     )
-    final_set = set(final_layers)
     observed_only_out = bool(summary.get("output_constants_observed_only", False))
 
     if target == "writer":
@@ -3706,15 +3830,9 @@ def build_mhc_ballast_constraints(
 
     missing_next_gw_set: set[int] = set()
     if target == "writer" and use_gw:
-        for k, entry in summary_by_layer.items():
-            if (
-                isinstance(entry, Mapping)
-                and entry.get("is_final_layer") is not True
-                and entry.get("has_next_block_gate_write") is False
-            ):
-                missing_next_gw_set.add(int(k))
         if downstream_scope == "all":
             raw_gw = diagnostics.get("gate_write_matrices_by_layer") or {}
+            final_mixer_gw_present = _final_mixer_gw_present_from_diagnostics(diagnostics, require_explicit=True)
             num_layers_val = summary.get("num_layers")
             all_layers = sorted(
                 set(int(k) for k in consts_src)
@@ -3722,7 +3840,18 @@ def build_mhc_ballast_constraints(
                 | set(int(k) for k in summary_by_layer)
             )
             for l in all_layers:
-                if l in final_set:
+                entry = _lookup_layer_key(summary_by_layer, l)
+                if _layer_missing_writer_downstream_gate_write(
+                    entry,
+                    summary=summary,
+                    downstream_scope="all",
+                    final_mixer_gw_present=final_mixer_gw_present,
+                ):
+                    missing_next_gw_set.add(l)
+                    continue
+                if isinstance(entry, Mapping) and entry.get("is_final_layer") is True:
+                    # Final layer without mixer is exempt; final layer with mixer already passed final-mixer
+                    # coverage above and has no later decoder blocks to check.
                     continue
                 if isinstance(num_layers_val, int) and not isinstance(num_layers_val, bool) and num_layers_val > 0:
                     later = list(range(l + 1, num_layers_val))
@@ -3730,6 +3859,16 @@ def build_mhc_ballast_constraints(
                     later = [k for k in all_layers if k > l]
                 if not later or any(not _normalize_gw_seq(_lookup_layer_key(raw_gw, k)) for k in later):
                     missing_next_gw_set.add(l)
+        else:
+            final_mixer_gw_present = _final_mixer_gw_present_from_diagnostics(diagnostics, require_explicit=False)
+            for k, entry in summary_by_layer.items():
+                if _layer_missing_writer_downstream_gate_write(
+                    entry,
+                    summary=summary,
+                    downstream_scope="next",
+                    final_mixer_gw_present=final_mixer_gw_present,
+                ):
+                    missing_next_gw_set.add(int(k))
     missing_next_gw_layers = sorted(missing_next_gw_set)
     return {
         "target": target,
@@ -3788,6 +3927,7 @@ def project_mhc_protected_direction(
             else (diagnostics.get("constants_by_layer") or {})
         )
         gw_by_layer = diagnostics.get("gate_write_matrices_by_layer") or {}
+    fm_gw_present = _final_mixer_gw_present_from_diagnostics(diagnostics, require_explicit=False)
     if layer is not None:
         lyr_int = int(layer)
         consts = _lookup_layer_key(consts_by_layer, lyr_int) if protect_constants else None
@@ -3798,19 +3938,24 @@ def project_mhc_protected_direction(
             layer_summary = _lookup_layer_key(summary_by_layer, lyr_int)
             # Only writer targets without a final hyper_connection_mixer have no downstream gate/write on the
             # final layer; block_input always protects the block's own entry gates (PR #1425, issue #1511).
-            is_final = (
-                target == "writer"
-                and isinstance(layer_summary, Mapping)
-                and layer_summary.get("is_final_layer") is True
-                and layer_summary.get("has_final_mixer") is not True
+            is_final_no_mixer = target == "writer" and _layer_is_final_without_mixer(layer_summary, summary)
+            missing_ds_gw = target == "writer" and _layer_missing_writer_downstream_gate_write(
+                layer_summary,
+                summary=summary,
+                downstream_scope="next",
+                final_mixer_gw_present=fm_gw_present,
             )
-            missing_next = (
-                target == "writer"
-                and isinstance(layer_summary, Mapping)
-                and layer_summary.get("is_final_layer") is not True
-                and layer_summary.get("has_next_block_gate_write") is False
-            )
-            if not is_final and (not gw or missing_next):
+            if not is_final_no_mixer and (not gw or missing_ds_gw):
+                if target == "writer" and _final_layer_has_mixer(layer_summary, summary):
+                    raise ValueError(
+                        f"diagnostics missing complete downstream gate/write matrices (final mixer) for final "
+                        f"layer {lyr_int} (issue #1405)"
+                    )
+                if target == "block_input":
+                    raise ValueError(
+                        f"diagnostics missing complete downstream gate/write matrices for layer {lyr_int} "
+                        "(target='block_input') (issue #1405)"
+                    )
                 raise ValueError(
                     f"diagnostics missing complete downstream gate/write matrices for non-final layer {lyr_int} "
                     "(issue #1405)"
@@ -3834,19 +3979,24 @@ def project_mhc_protected_direction(
                 )
             if protect_gate_write:
                 layer_summary = _lookup_layer_key(summary_by_layer, lyr_int)
-                is_final = (
-                    target == "writer"
-                    and isinstance(layer_summary, Mapping)
-                    and layer_summary.get("is_final_layer") is True
-                    and layer_summary.get("has_final_mixer") is not True
+                is_final_no_mixer = target == "writer" and _layer_is_final_without_mixer(layer_summary, summary)
+                missing_ds_gw = target == "writer" and _layer_missing_writer_downstream_gate_write(
+                    layer_summary,
+                    summary=summary,
+                    downstream_scope="next",
+                    final_mixer_gw_present=fm_gw_present,
                 )
-                missing_next = (
-                    target == "writer"
-                    and isinstance(layer_summary, Mapping)
-                    and layer_summary.get("is_final_layer") is not True
-                    and layer_summary.get("has_next_block_gate_write") is False
-                )
-                if not is_final and (not g_l or missing_next):
+                if not is_final_no_mixer and (not g_l or missing_ds_gw):
+                    if target == "writer" and _final_layer_has_mixer(layer_summary, summary):
+                        raise ValueError(
+                            f"diagnostics missing complete downstream gate/write matrices (final mixer) for final "
+                            f"layer {lyr_int} in pooled protection (issue #1405)"
+                        )
+                    if target == "block_input":
+                        raise ValueError(
+                            f"diagnostics missing complete downstream gate/write matrices for layer {lyr_int} "
+                            "in pooled protection (target='block_input') (issue #1405)"
+                        )
                     raise ValueError(
                         f"diagnostics missing complete downstream gate/write matrices for non-final layer {lyr_int} "
                         "in pooled protection (issue #1405)"
@@ -3969,6 +4119,7 @@ def mhc_centered_stream_hook(
     alphas: Mapping[int, float],
     *,
     diagnostics: dict[str, Any],
+    downstream_scope: str = "next",
     mode: str = "nullspace",
     center_source: str = "calibration",
     protect_gate_write: bool = True,
@@ -4056,12 +4207,15 @@ def mhc_centered_stream_hook(
     constraints = build_mhc_ballast_constraints(
         diagnostics,
         target="writer",
+        downstream_scope=downstream_scope,
         protect_constants=True,
         protect_gate_write=protect_gate_write,
         protect_early_layers=protect_early_layers,
         exclude_negligible_write=exclude_negligible_write,
         min_retention=min_retention,
     )
+    summary = diagnostics.get("manifest_summary") or {}
+    summary_by_layer = summary.get("by_layer") or {}
     excluded = set(constraints["negligible_write_layers"]) | {
         i for i in range(n_layers) if i < constraints["protect_early_layers"]
     }
@@ -4082,6 +4236,20 @@ def mhc_centered_stream_hook(
         if m_l is None:
             raise ValueError(f"diagnostics missing output constants for active layer {lyr} (issue #1405)")
         if protect_gate_write and lyr not in final_layers and (not gw_l or lyr in missing_next_gw):
+            layer_summary = _lookup_layer_key(summary_by_layer, lyr)
+            if _final_layer_has_mixer(layer_summary, summary):
+                raise ValueError(
+                    f"diagnostics missing complete downstream gate/write matrices (final mixer) for final active "
+                    f"layer {lyr} (issue #1405)"
+                )
+            if downstream_scope == "all" and _model_missing_final_mixer_gate_write(
+                summary,
+                final_mixer_gw_present=_final_mixer_gw_present_from_diagnostics(diagnostics, require_explicit=True),
+            ):
+                raise ValueError(
+                    f"diagnostics missing complete downstream gate/write matrices (final mixer under "
+                    f"downstream_scope='all') for active layer {lyr} (issue #1405)"
+                )
             raise ValueError(
                 f"diagnostics missing complete downstream gate/write matrices for non-final active layer {lyr} "
                 "(issue #1405)"

@@ -412,3 +412,76 @@ def test_check_cvec_ballast_safety_fails_closed_without_downstream_gate_write():
             )
         assert rep["verified"] is False
         assert rep["safe"] is False
+
+
+def test_check_cvec_ballast_safety_final_mixer_coverage_and_fail_closed():
+    """Issue #1511 (Codex Round 1 P2): final layer with a final mixer has no next decoder block
+    (`has_next_block_gate_write=False`), so coverage must check `has_final_mixer_gate_write is True`
+    separately: valid final-mixer matrices verify cleanly with zero warnings, while unreadable final-mixer
+    matrices fail closed even when intra-block gate matrices are present."""
+    import warnings
+
+    m3 = [[1.0, 0.0, 0.0, 0.0]]
+    w_fm = [[0.0, 1.0, 0.0, 0.0]]
+    w_intra = [[0.0, 0.0, 0.0, 1.0]]
+    vec = [0.0, 0.0, 1.0, 0.0]
+
+    # 1) Final layer with readable final-mixer matrices (and has_next_block_gate_write=False) -> covered & zero warnings!
+    diag_valid_fm = {
+        "output_constants_by_layer": {3: m3},
+        "downstream_gate_write_by_layer": {3: [w_fm]},
+        "final_mixer_gate_write_matrices": [w_fm],
+        "manifest_summary": {
+            "has_final_mixer": True,
+            "has_final_mixer_gate_write": True,
+            "by_layer": {
+                "3": {
+                    "is_final_layer": True,
+                    "has_final_mixer": True,
+                    "has_final_mixer_gate_write": True,
+                    "has_next_block_gate_write": False,
+                }
+            },
+        },
+    }
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        rep_ok = cvec_mod.check_cvec_ballast_safety(
+            {3: vec},
+            arch="qwen4_moe",
+            ballast_diagnostics=diag_valid_fm,
+        )
+    assert caught == []
+    assert rep_ok["by_layer"][3]["covered"] is True
+    assert rep_ok["verified"] is True
+    assert rep_ok["safe"] is True
+    assert rep_ok["warnings"] == []
+
+    # 2) Final layer with unreadable final-mixer matrices even when non-empty intra-block gates exist -> fail closed!
+    diag_unreadable_fm = {
+        "output_constants_by_layer": {3: m3},
+        "downstream_gate_write_by_layer": {3: [w_intra]},
+        "final_mixer_gate_write_matrices": [],
+        "manifest_summary": {
+            "has_final_mixer": True,
+            "has_final_mixer_gate_write": False,
+            "by_layer": {
+                "3": {
+                    "is_final_layer": True,
+                    "has_final_mixer": True,
+                    "has_final_mixer_gate_write": False,
+                    "has_intra_block_mlp_gate_write": True,
+                    "has_next_block_gate_write": False,
+                }
+            },
+        },
+    }
+    with pytest.warns(RuntimeWarning, match=r"missing downstream gate/write diagnostics \(final mixer\)"):
+        rep_bad = cvec_mod.check_cvec_ballast_safety(
+            {3: vec},
+            arch="qwen4_moe",
+            ballast_diagnostics=diag_unreadable_fm,
+        )
+    assert rep_bad["by_layer"][3]["covered"] is False
+    assert rep_bad["verified"] is False
+    assert rep_bad["safe"] is False

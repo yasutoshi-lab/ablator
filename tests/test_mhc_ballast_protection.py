@@ -1056,6 +1056,10 @@ def test_qwen4_final_mixer_protection_partial_diagnose_and_writer_fail_closed():
     tok = _DummyTokenizer()
     prompts = PromptSet("calib", ["one two three four", "five six seven eight"])
     diag = collect_mhc_ballast_diagnostics(model, tok, prompts, batch_size=2)
+    assert diag["has_final_mixer"] is True
+    assert diag["has_final_mixer_gate_write"] is True
+    assert diag["manifest_summary"]["has_final_mixer"] is True
+    assert diag["manifest_summary"]["has_final_mixer_gate_write"] is True
     assert len(diag["final_mixer_gate_write_matrices"]) == 1
     assert diag["manifest_summary"]["final_mixer_path"] == "model.hyper_connection_mixer"
     assert diag["manifest_summary"]["by_layer"]["3"]["has_final_mixer"] is True
@@ -1072,6 +1076,7 @@ def test_qwen4_final_mixer_protection_partial_diagnose_and_writer_fail_closed():
     # downstream_scope='all' also carries final_mixer_gate_write_matrices on every layer including layer 3.
     all_c = build_mhc_ballast_constraints(diag, target="writer", downstream_scope="all")
     assert len(all_c["gate_write_by_layer"][3]) == 1
+    assert all_c["missing_next_block_gate_write_layers"] == []
 
     # 2) Partial-layer diagnose_stream_constants keeps next-layer l+1 static gate/write matrices!
     torch.manual_seed(55)
@@ -1082,6 +1087,8 @@ def test_qwen4_final_mixer_protection_partial_diagnose_and_writer_fail_closed():
         gate_write_matrices_by_layer={1: [w_l1], 2: [w_l2]},
         num_layers=4,
     )
+    assert partial["has_final_mixer"] is False
+    assert partial["manifest_summary"]["has_final_mixer"] is False
     assert partial["manifest_summary"]["by_layer"]["1"]["has_next_block_gate_write"] is True
     assert partial["manifest_summary"]["by_layer"]["1"]["downstream_gate_write_layer"] == 2
     assert len(partial["downstream_gate_write_by_layer"][1]) == 1
@@ -1097,6 +1104,137 @@ def test_qwen4_final_mixer_protection_partial_diagnose_and_writer_fail_closed():
     ):
         with pytest.raises(ValueError, match="missing complete downstream gate/write matrices"):
             project_mhc_protected_direction(torch.randn(32), bad_diag, layer=1, target="writer")
+
+
+def test_final_mixer_coverage_required_independently_of_intra_block_gates():
+    """Issue #1511 (Codex Round 1 P1): when the final layer has a final mixer with unreadable gate matrices
+    (`has_final_mixer=True, has_final_mixer_gate_write=False`) AND non-empty intra-block MLP gates
+    (`downstream_gate_write_by_layer[L-1]` non-empty), single-layer projection, pooled projection,
+    build_mhc_ballast_constraints, apply_edit, and mhc_centered_stream_hook (both downstream_scope='next'
+    and 'all') MUST all fail closed; and once valid final-mixer gate matrices are present, all succeed."""
+    import warnings
+
+    hidden = 128
+    model = _Dummy4StreamModel(hidden=hidden, num_streams=4).eval()
+    # Make layer 3 active (non-negligible write) so default mhc_centered_stream_hook and cvec audit exercise it.
+    model.model.layers[3] = _DummyGatedResidualBlock(
+        hidden, 4, layer_idx=3, ballast_stream=2, negligible_write=False
+    ).eval()
+    # Add an intra-block MLP HC gate on layer 3 so downstream_gate_write_by_layer[3] is non-empty even without
+    # readable final-mixer matrices.
+    torch.manual_seed(151101)
+    model.model.layers[3].mlp_hyper_connection = nn.Module()
+    model.model.layers[3].mlp_hyper_connection.input_mix_weight_down = nn.Linear(4 * hidden, 1, bias=False)
+
+    unreadable_mixer = nn.Module()
+    unreadable_mixer.custom_unrecognized_gate = nn.Linear(4 * hidden, 1, bias=False)
+    model.model.hyper_connection_mixer = unreadable_mixer
+
+    tok = _DummyTokenizer()
+    prompts = PromptSet("calib", ["one two three four", "five six seven eight"])
+    diag_unreadable = collect_mhc_ballast_diagnostics(model, tok, prompts, batch_size=2)
+
+    assert diag_unreadable["has_final_mixer"] is True
+    assert diag_unreadable["has_final_mixer_gate_write"] is False
+    assert diag_unreadable["manifest_summary"]["has_final_mixer"] is True
+    assert diag_unreadable["manifest_summary"]["has_final_mixer_gate_write"] is False
+    assert diag_unreadable["manifest_summary"]["by_layer"]["3"]["is_final_layer"] is True
+    assert diag_unreadable["manifest_summary"]["by_layer"]["3"]["has_final_mixer"] is True
+    assert diag_unreadable["manifest_summary"]["by_layer"]["3"]["has_final_mixer_gate_write"] is False
+    assert diag_unreadable["manifest_summary"]["by_layer"]["3"]["has_intra_block_mlp_gate_write"] is True
+    assert len(diag_unreadable["downstream_gate_write_by_layer"][3]) == 1
+
+    c_next_bad = build_mhc_ballast_constraints(diag_unreadable, target="writer", downstream_scope="next")
+    c_all_bad = build_mhc_ballast_constraints(diag_unreadable, target="writer", downstream_scope="all")
+    assert c_next_bad["missing_next_block_gate_write_layers"] == [3]
+    assert c_all_bad["missing_next_block_gate_write_layers"] == [0, 1, 2, 3]
+
+    torch.manual_seed(151102)
+    r = torch.randn(hidden)
+
+    with pytest.raises(ValueError, match="final mixer"):
+        project_mhc_protected_direction(r, diag_unreadable, layer=3, target="writer")
+    with pytest.raises(ValueError, match="final mixer"):
+        project_mhc_protected_direction(r, diag_unreadable, layer=None, target="writer")
+    with pytest.raises(ValueError, match="final mixer"):
+        mhc_centered_stream_hook(
+            model, r, alphas={3: 1.0}, diagnostics=diag_unreadable, downstream_scope="next"
+        )
+    with pytest.raises(ValueError, match="final mixer"):
+        mhc_centered_stream_hook(
+            model, r, alphas={3: 1.0}, diagnostics=diag_unreadable, downstream_scope="all"
+        )
+    # Under downstream_scope='all', even a non-final layer fails closed when the model's final mixer lacks gates.
+    with pytest.raises(ValueError, match="final mixer"):
+        mhc_centered_stream_hook(
+            model, r, alphas={2: 1.0}, diagnostics=diag_unreadable, downstream_scope="all"
+        )
+    modules = find_edit_modules(model, moe_experts="shared", mhc_block_input=True, classify_input=False)
+    with pytest.raises(ValueError, match="missing complete downstream gate/write matrices"):
+        apply_edit(
+            model,
+            r,
+            attn_alphas={3: 1.0},
+            mlp_alphas={},
+            attn_modules=modules["attn"],
+            mlp_modules=modules["mlp"],
+            mhc_ballast_constraints=c_next_bad,
+        )
+
+    # Now expose readable final-mixer gate matrices alongside the intra-block MLP gate: all paths succeed!
+    readable_mixer = nn.Module()
+    torch.manual_seed(151103)
+    readable_mixer.input_mix_weight_down = nn.Linear(4 * hidden, 1, bias=False)
+    model.model.hyper_connection_mixer = readable_mixer
+
+    diag_readable = collect_mhc_ballast_diagnostics(model, tok, prompts, batch_size=2)
+    assert diag_readable["has_final_mixer"] is True
+    assert diag_readable["has_final_mixer_gate_write"] is True
+    assert diag_readable["manifest_summary"]["by_layer"]["3"]["has_final_mixer_gate_write"] is True
+    assert diag_readable["manifest_summary"]["by_layer"]["3"]["has_next_block_gate_write"] is False
+    assert len(diag_readable["downstream_gate_write_by_layer"][3]) == 2
+
+    c_next_ok = build_mhc_ballast_constraints(diag_readable, target="writer", downstream_scope="next")
+    c_all_ok = build_mhc_ballast_constraints(diag_readable, target="writer", downstream_scope="all")
+    assert c_next_ok["missing_next_block_gate_write_layers"] == []
+    assert c_all_ok["missing_next_block_gate_write_layers"] == []
+
+    fm_rows = extract_gate_write_rows([readable_mixer.input_mix_weight_down], hidden)
+    intra_rows = extract_gate_write_rows([model.model.layers[3].mlp_hyper_connection.input_mix_weight_down], hidden)
+
+    r3_ok, _ = project_mhc_protected_direction(r, diag_readable, layer=3, target="writer")
+    assert float((fm_rows @ r3_ok.double()).abs().max().item()) < 1e-5
+    assert float((intra_rows @ r3_ok.double()).abs().max().item()) < 1e-5
+
+    r_pool_ok, _ = project_mhc_protected_direction(r, diag_readable, layer=None, target="writer")
+    assert float((fm_rows @ r_pool_ok.double()).abs().max().item()) < 1e-5
+    assert float((intra_rows @ r_pool_ok.double()).abs().max().item()) < 1e-5
+
+    with mhc_centered_stream_hook(
+        model, r, alphas={3: 1.0}, diagnostics=diag_readable, downstream_scope="next"
+    ) as h_next:
+        assert float((fm_rows @ h_next.projected_by_layer[3][0].double()).abs().max().item()) < 1e-5
+
+    with mhc_centered_stream_hook(
+        model, r, alphas={3: 1.0}, diagnostics=diag_readable, downstream_scope="all"
+    ) as h_all_3:
+        assert float((fm_rows @ h_all_3.projected_by_layer[3][0].double()).abs().max().item()) < 1e-5
+
+    with mhc_centered_stream_hook(
+        model, r, alphas={2: 1.0}, diagnostics=diag_readable, downstream_scope="all"
+    ) as h_all_2:
+        assert float((fm_rows @ h_all_2.projected_by_layer[2][0].double()).abs().max().item()) < 1e-5
+
+    # Strata cvec ballast safety also verifies cleanly on layer 3 without a next decoder block!
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        rep_ok = strata_cvec.check_cvec_ballast_safety(
+            {3: r3_ok.tolist()}, arch="qwen4_moe", ballast_diagnostics=diag_readable
+        )
+    assert caught == []
+    assert rep_ok["by_layer"][3]["covered"] is True
+    assert rep_ok["verified"] is True
+    assert rep_ok["safe"] is True
 
 
 def test_mhc_contents_differ_collect_block_inputs_2d_forwards_read_and_nullspace_live_center():
