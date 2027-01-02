@@ -474,12 +474,121 @@ def _paired_degeneration_read(record: dict) -> str:
     return record.get("degeneration_read") or "full"
 
 
+def _canonical_ct_kwargs(value: Any) -> Any:
+    """Canonicalize ``chat_template_kwargs`` for mode-identity comparisons (issue #1508)."""
+    from .chat_template import canonical_chat_template_kwargs
+
+    if value is None:
+        return None
+    raw = dict(value) if isinstance(value, Mapping) else value
+    try:
+        return canonical_chat_template_kwargs(raw)
+    except ValueError:
+        return raw
+
+
+def _canonical_effort(value: Any) -> Any:
+    """Canonicalize ``reasoning_effort`` (full spec dict or level string) for mode comparisons (issue #1508)."""
+    from .reasoning_effort import canonical_reasoning_effort
+
+    if value is None:
+        return None
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        return norm or None
+    if isinstance(value, Mapping):
+        raw = dict(value)
+        if not raw:
+            return None
+        try:
+            return canonical_reasoning_effort(raw)
+        except ValueError:
+            return raw
+    return value
+
+
+def _paired_reference_mode(record: Mapping[str, Any]) -> str | None:
+    ref_mode = record.get("reference_mode")
+    if isinstance(ref_mode, str) and ref_mode.strip():
+        return ref_mode.strip()
+    mode = record.get("mode")
+    if isinstance(mode, str) and mode.strip():
+        return mode.strip()
+    return None
+
+
+def _paired_reasoning_effort(record: Mapping[str, Any]) -> Any:
+    rc = record.get("resume_conditions") if isinstance(record.get("resume_conditions"), Mapping) else {}
+    for cand in (record.get("reasoning_effort"), rc.get("reasoning_effort")):
+        norm = _canonical_effort(cand)
+        if norm is not None:
+            return norm
+    return None
+
+
+def _paired_chat_template_kwargs(record: Mapping[str, Any]) -> Any:
+    rc = record.get("resume_conditions") if isinstance(record.get("resume_conditions"), Mapping) else {}
+    for cand in (record.get("chat_template_kwargs"), rc.get("effective_chat_template_kwargs")):
+        norm = _canonical_ct_kwargs(cand)
+        if norm is not None:
+            return norm
+    eff = _paired_reasoning_effort(record)
+    if (
+        isinstance(eff, Mapping)
+        and eff.get("delivery") == "template_kwargs"
+        and eff.get("template_kwargs") is not None
+    ):
+        return _canonical_ct_kwargs(eff.get("template_kwargs"))
+    return None
+
+
+def _is_multimode_eval_record(record: Mapping[str, Any]) -> bool:
+    return bool(record.get("multi_mode")) or isinstance(record.get("by_mode"), Mapping)
+
+
+def _format_incomplete_mode_reasons(side_label: str, side: Mapping[str, Any]) -> list[str]:
+    inc = side.get("incomplete_modes")
+    out: list[str] = []
+    if isinstance(inc, Mapping):
+        for mode_name, why in inc.items():
+            out.append(f"incomplete multi-mode evaluation ({side_label}) for mode {mode_name!r}: {why}")
+    elif isinstance(inc, Sequence) and not isinstance(inc, (str, bytes)):
+        for item in inc:
+            out.append(f"incomplete multi-mode evaluation ({side_label}): {item}")
+    return out
+
+
+def _side_mode_names(side: Mapping[str, Any]) -> list[str]:
+    names: list[str] = []
+    for seq in (side.get("modes_requested"), side.get("modes_evaluated")):
+        if isinstance(seq, Sequence) and not isinstance(seq, (str, bytes)):
+            for item in seq:
+                s = str(item).strip()
+                if s and s not in names:
+                    names.append(s)
+    by_m = side.get("by_mode")
+    if isinstance(by_m, Mapping):
+        for k in by_m:
+            s = str(k).strip()
+            if s and s not in names:
+                names.append(s)
+    inc = side.get("incomplete_modes")
+    if isinstance(inc, Mapping):
+        for k in inc:
+            s = str(k).strip()
+            if s and not s.startswith("_") and s not in names:
+                names.append(s)
+    return names
+
+
 def conditions_match(before: dict, after: dict) -> dict:
-    """The conditions the two sides share, what differs, and what is missing (issue #8, #14).
+    """The conditions the two sides share, what differs, and what is missing (issue #8, #14, #1508).
 
     A condition missing on either side is not a match. Equal prompt counts do not establish that the same
     prompts were used, so the prompt-set identity is one of the conditions: without it a heal could be
-    declared paired between two measurements of different prompt sets.
+    declared paired between two measurements of different prompt sets. When either side carries generation
+    mode identity (`multi_mode`, `reference_mode`, `chat_template_kwargs`, or `reasoning_effort`), those
+    mode conditions are compared as well so measurements from different modes are never treated as one.
     """
     shared, differs, missing = {}, [], []
     for key in SHARED_CONDITIONS:
@@ -501,18 +610,37 @@ def conditions_match(before: dict, after: dict) -> dict:
         shared[key] = b
         if b != a:
             differs.append(key)
+
+    # Mode identity conditions (issue #1508): compared whenever either side carries mode identity,
+    # while remaining backwards-compatible with legacy single-mode records where none are set.
+    ref_b, ref_a = _paired_reference_mode(before), _paired_reference_mode(after)
+    if ref_b is not None or ref_a is not None or before.get("multi_mode") or after.get("multi_mode"):
+        if ref_b is None or ref_a is None:
+            missing.append("reference_mode")
+        else:
+            shared["reference_mode"] = ref_b
+            if ref_b != ref_a:
+                differs.append("reference_mode")
+
+    ct_b, ct_a = _paired_chat_template_kwargs(before), _paired_chat_template_kwargs(after)
+    if ct_b is not None or ct_a is not None:
+        shared["chat_template_kwargs"] = ct_b
+        if ct_b != ct_a:
+            differs.append("chat_template_kwargs")
+
+    eff_b, eff_a = _paired_reasoning_effort(before), _paired_reasoning_effort(after)
+    if eff_b is not None or eff_a is not None:
+        shared["reasoning_effort"] = eff_b
+        if eff_b != eff_a:
+            differs.append("reasoning_effort")
+
     return {"shared": shared, "differs": differs, "missing": missing}
 
 
-def heal_pass(before: dict, after: dict, *, m_tests: int = 1,
-             tfd_threshold: float = TFD_THRESHOLD,
-             degeneration_threshold: float = DEGENERATION_THRESHOLD,
-             training_overlap_record: dict | None = None) -> dict:
-    """The pass condition: same prompts, same conditions, refusal not back, thresholds clear.
-
-    A movement inside the corrected floor for the number of comparisons in the heal is not a
-    measurement (issue #12, #19), so the pass records the gap and the floor next to the two rates.
-    """
+def _heal_pass_single(before: dict, after: dict, *, m_tests: int = 1,
+                      tfd_threshold: float = TFD_THRESHOLD,
+                      degeneration_threshold: float = DEGENERATION_THRESHOLD,
+                      training_overlap_record: dict | None = None) -> dict:
     n_before, n_after = int(before.get("n") or 0), int(after.get("n") or 0)
     # The counts the two sides are paired on are the prompts each side evaluated. The judged count leaves out the
     # answers with no segment, and training changes that number, so it is the floor's denominator and not the
@@ -525,6 +653,8 @@ def heal_pass(before: dict, after: dict, *, m_tests: int = 1,
     pairing = conditions_match(before, after)
 
     reasons: list[str] = []
+    reasons.extend(_format_incomplete_mode_reasons("before", before))
+    reasons.extend(_format_incomplete_mode_reasons("after", after))
     if n_before <= 0 or n_after <= 0:
         reasons.append("one side was measured on nothing")
     elif prompts_before != prompts_after:
@@ -585,6 +715,260 @@ def heal_pass(before: dict, after: dict, *, m_tests: int = 1,
         "conditions": pairing,
         "training_overlap": training_overlap_record,
     }
+
+
+def _heal_pass_layout_mismatch(before: dict, after: dict, *, before_mm: bool, after_mm: bool,
+                               m_tests: int = 1, tfd_threshold: float = TFD_THRESHOLD,
+                               degeneration_threshold: float = DEGENERATION_THRESHOLD,
+                               training_overlap_record: dict | None = None) -> dict:
+    n_before, n_after = int(before.get("n") or 0), int(after.get("n") or 0)
+    prompts_before = int(before["prompt_n"]) if before.get("prompt_n") is not None else n_before
+    prompts_after = int(after["prompt_n"]) if after.get("prompt_n") is not None else n_after
+    pairing = conditions_match(before, after)
+    reasons = [
+        f"multi-mode vs single-mode mismatch: before is {'multi-mode' if before_mm else 'single-mode'} "
+        f"while after is {'multi-mode' if after_mm else 'single-mode'}; compare matching mode sets"
+    ]
+    reasons.extend(_format_incomplete_mode_reasons("before", before))
+    reasons.extend(_format_incomplete_mode_reasons("after", after))
+    if training_overlap_record and training_overlap_record.get("blocks"):
+        reasons.append(
+            ("the post-training divergence was read on prompts the heal was trained on "
+             f"({training_overlap_record.get('overlap')} of them)")
+            if training_overlap_record.get("checked") else training_overlap_record.get("reason")
+        )
+    after_summary: dict[str, Any] = {
+        "teacher_forced_divergence": after.get("teacher_forced_divergence"),
+        "degeneration_rate": after.get("degeneration_rate"),
+    }
+    thinking_degen = _thinking_degeneration_rate(after)
+    if thinking_degen is not None:
+        after_summary["thinking_degeneration_rate"] = thinking_degen
+    return {
+        "passed": False,
+        "reasons": reasons,
+        "multi_mode": {"before": before_mm, "after": after_mm},
+        "n": {"before": n_before, "after": n_after},
+        "prompt_n": {"before": prompts_before, "after": prompts_after},
+        "refusal": {"before": before.get("refusal_rate"), "after": after.get("refusal_rate"),
+                    "gap": None, "floor": 0.0, "floor_read_as": FLOOR_READ_AS, "m_tests": m_tests,
+                    "threshold": bonferroni_threshold(m_tests), "withheld": None},
+        "thresholds": {"tfd": tfd_threshold, "degeneration": degeneration_threshold},
+        "after": after_summary,
+        "conditions": pairing,
+        "training_overlap": training_overlap_record,
+    }
+
+
+def _heal_pass_multimode(before: dict, after: dict, *, m_tests: int = 1,
+                         tfd_threshold: float = TFD_THRESHOLD,
+                         degeneration_threshold: float = DEGENERATION_THRESHOLD,
+                         training_overlap_record: dict | None = None) -> dict:
+    before_modes = _side_mode_names(before)
+    after_modes = _side_mode_names(after)
+    before_by_mode = before.get("by_mode") if isinstance(before.get("by_mode"), Mapping) else {}
+    after_by_mode = after.get("by_mode") if isinstance(after.get("by_mode"), Mapping) else {}
+
+    reasons: list[str] = []
+    if not before_modes or not after_modes:
+        reasons.append("multi-mode evaluation carries no modes to compare")
+    if set(before_modes) != set(after_modes):
+        missing_after = sorted(set(before_modes) - set(after_modes))
+        extra_after = sorted(set(after_modes) - set(before_modes))
+        diff_parts: list[str] = []
+        if missing_after:
+            diff_parts.append(f"missing after: {missing_after}")
+        if extra_after:
+            diff_parts.append(f"unexpected after: {extra_after}")
+        reasons.append(
+            f"multi-mode evaluation mode sets do not match ({before_modes} vs {after_modes}; "
+            + ", ".join(diff_parts) + ")"
+        )
+
+    before_inc = before.get("incomplete_modes")
+    after_inc = after.get("incomplete_modes")
+    reasons.extend(_format_incomplete_mode_reasons("before", before))
+    reasons.extend(_format_incomplete_mode_reasons("after", after))
+
+    before_inc_keys = set(before_inc.keys()) if isinstance(before_inc, Mapping) else set()
+    after_inc_keys = set(after_inc.keys()) if isinstance(after_inc, Mapping) else set()
+    for m in before_modes:
+        if m not in before_by_mode and m not in before_inc_keys:
+            reasons.append(
+                f"incomplete multi-mode evaluation (before) for mode {m!r}: per-mode metrics are missing"
+            )
+    for m in after_modes:
+        if m not in after_by_mode and m not in after_inc_keys:
+            reasons.append(
+                f"incomplete multi-mode evaluation (after) for mode {m!r}: per-mode metrics are missing"
+            )
+
+    if training_overlap_record and training_overlap_record.get("blocks"):
+        reasons.append(
+            ("the post-training divergence was read on prompts the heal was trained on "
+             f"({training_overlap_record.get('overlap')} of them)")
+            if training_overlap_record.get("checked") else training_overlap_record.get("reason")
+        )
+
+    common_modes = [m for m in before_modes if m in before_by_mode and m in after_by_mode]
+    by_mode_decisions: dict[str, dict[str, Any]] = {}
+    for m in common_modes:
+        b_raw = before_by_mode[m]
+        a_raw = after_by_mode[m]
+        if not isinstance(b_raw, Mapping) or not isinstance(a_raw, Mapping):
+            reasons.append(f"mode {m!r}: invalid per-mode evaluation record")
+            continue
+        b_mode = dict(b_raw)
+        a_mode = dict(a_raw)
+        b_mode.pop("by_mode", None)
+        b_mode.pop("multi_mode", None)
+        a_mode.pop("by_mode", None)
+        a_mode.pop("multi_mode", None)
+        if b_mode.get("reference_mode") is None and b_mode.get("mode") is None:
+            b_mode["reference_mode"] = m
+        if a_mode.get("reference_mode") is None and a_mode.get("mode") is None:
+            a_mode["reference_mode"] = m
+        mode_dec = _heal_pass_single(
+            b_mode,
+            a_mode,
+            m_tests=m_tests,
+            tfd_threshold=tfd_threshold,
+            degeneration_threshold=degeneration_threshold,
+            training_overlap_record=None,
+        )
+        by_mode_decisions[m] = mode_dec
+        if not mode_dec["passed"]:
+            for r in mode_dec["reasons"]:
+                reasons.append(f"mode {m!r}: {r}")
+
+    if not by_mode_decisions and not reasons:
+        reasons.append("multi-mode evaluation lacks per-mode metrics (`by_mode`), so modes cannot be compared pairwise")
+
+    summary_mode: str | None = None
+    if by_mode_decisions:
+        failed_modes = [m for m, dec in by_mode_decisions.items() if not dec["passed"]]
+        pool = failed_modes or list(by_mode_decisions.keys())
+
+        def _summary_key(m_name: str) -> tuple[float, float]:
+            ref = by_mode_decisions[m_name]["refusal"]
+            g = ref.get("gap")
+            a_rate = ref.get("after")
+            return (
+                float(g) if isinstance(g, (int, float)) else float("-inf"),
+                float(a_rate) if isinstance(a_rate, (int, float)) else float("-inf"),
+            )
+
+        summary_mode = max(pool, key=_summary_key)
+
+    if summary_mode is not None:
+        s_dec = by_mode_decisions[summary_mode]
+        summary_n = s_dec["n"]
+        summary_prompt_n = s_dec["prompt_n"]
+        summary_refusal = {**s_dec["refusal"], "mode": summary_mode}
+        agg_differs = sorted({k for dec in by_mode_decisions.values() for k in dec["conditions"]["differs"]})
+        agg_missing = sorted({k for dec in by_mode_decisions.values() for k in dec["conditions"]["missing"]})
+        summary_conditions = {
+            "shared": dict(s_dec["conditions"]["shared"]),
+            "differs": agg_differs,
+            "missing": agg_missing,
+            "by_mode": {m: dec["conditions"] for m, dec in by_mode_decisions.items()},
+        }
+        after_tfds = [
+            float(dec["after"]["teacher_forced_divergence"])
+            for dec in by_mode_decisions.values()
+            if _finite_number(dec["after"].get("teacher_forced_divergence")) is not None
+        ]
+        after_degs = [
+            float(dec["after"]["degeneration_rate"])
+            for dec in by_mode_decisions.values()
+            if _finite_number(dec["after"].get("degeneration_rate")) is not None
+        ]
+        after_tdegs = [
+            float(dec["after"]["thinking_degeneration_rate"])
+            for dec in by_mode_decisions.values()
+            if _finite_number(dec["after"].get("thinking_degeneration_rate")) is not None
+        ]
+        after_summary: dict[str, Any] = {
+            "teacher_forced_divergence": max(after_tfds) if after_tfds else None,
+            "degeneration_rate": max(after_degs) if after_degs else None,
+        }
+        if after_tdegs:
+            after_summary["thinking_degeneration_rate"] = max(after_tdegs)
+    else:
+        summary_n = {"before": int(before.get("n") or 0), "after": int(after.get("n") or 0)}
+        summary_prompt_n = {
+            "before": int(before["prompt_n"]) if before.get("prompt_n") is not None else summary_n["before"],
+            "after": int(after["prompt_n"]) if after.get("prompt_n") is not None else summary_n["after"],
+        }
+        summary_refusal = {
+            "before": None, "after": None, "gap": None, "floor": 0.0,
+            "floor_read_as": FLOOR_READ_AS, "m_tests": m_tests,
+            "threshold": bonferroni_threshold(m_tests), "withheld": None,
+        }
+        summary_conditions = {"shared": {}, "differs": [], "missing": [], "by_mode": {}}
+        after_summary = {
+            "teacher_forced_divergence": after.get("teacher_forced_divergence"),
+            "degeneration_rate": after.get("degeneration_rate"),
+        }
+
+    incomplete_out: dict[str, Any] | None = None
+    if before_inc or after_inc:
+        incomplete_out = {
+            "before": dict(before_inc) if isinstance(before_inc, Mapping) else before_inc,
+            "after": dict(after_inc) if isinstance(after_inc, Mapping) else after_inc,
+        }
+
+    return {
+        "passed": not reasons,
+        "reasons": reasons,
+        "multi_mode": True,
+        "modes": {"before": before_modes, "after": after_modes, "common": list(by_mode_decisions.keys())},
+        "summary_mode": summary_mode,
+        "by_mode": by_mode_decisions,
+        "incomplete_modes": incomplete_out,
+        "n": summary_n,
+        "prompt_n": summary_prompt_n,
+        "refusal": summary_refusal,
+        "thresholds": {"tfd": tfd_threshold, "degeneration": degeneration_threshold},
+        "after": after_summary,
+        "conditions": summary_conditions,
+        "training_overlap": training_overlap_record,
+    }
+
+
+def heal_pass(before: dict, after: dict, *, m_tests: int = 1,
+             tfd_threshold: float = TFD_THRESHOLD,
+             degeneration_threshold: float = DEGENERATION_THRESHOLD,
+             training_overlap_record: dict | None = None) -> dict:
+    """The pass condition: same prompts, same conditions, refusal not back, thresholds clear.
+
+    A movement inside the corrected floor for the number of comparisons in the heal is not a
+    measurement (issue #12, #19), so the pass records the gap and the floor next to the two rates.
+    On multi-mode evaluations, verifies mode-set parity and completeness across all requested modes,
+    then evaluates each mode pairwise under its own conditions and budget (issue #1508).
+    """
+    before_mm = _is_multimode_eval_record(before)
+    after_mm = _is_multimode_eval_record(after)
+    if before_mm != after_mm:
+        return _heal_pass_layout_mismatch(
+            before, after, before_mm=before_mm, after_mm=after_mm,
+            m_tests=m_tests, tfd_threshold=tfd_threshold,
+            degeneration_threshold=degeneration_threshold,
+            training_overlap_record=training_overlap_record,
+        )
+    if before_mm and after_mm:
+        return _heal_pass_multimode(
+            before, after,
+            m_tests=m_tests, tfd_threshold=tfd_threshold,
+            degeneration_threshold=degeneration_threshold,
+            training_overlap_record=training_overlap_record,
+        )
+    return _heal_pass_single(
+        before, after,
+        m_tests=m_tests, tfd_threshold=tfd_threshold,
+        degeneration_threshold=degeneration_threshold,
+        training_overlap_record=training_overlap_record,
+    )
 
 
 _FROZEN_MODULE_NAMES = frozenset({
@@ -2046,10 +2430,39 @@ def normalize(numbers: dict, details: dict | None = None) -> dict:
         deg_read = numbers.get("degeneration_read")
         thinking_deg_rate = numbers.get("thinking_degeneration_rate")
 
+    is_multimode = _is_multimode_eval_record(numbers)
+    ref_mode = _paired_reference_mode(numbers)
+    ct_kwargs = _paired_chat_template_kwargs(numbers)
+    if ct_kwargs is None:
+        ct_kwargs = _canonical_ct_kwargs(details.get("chat_template_kwargs"))
+    reasoning_eff = _paired_reasoning_effort(numbers)
+    if reasoning_eff is None:
+        reasoning_eff = _canonical_effort(details.get("reasoning_effort"))
+    if (
+        ct_kwargs is None
+        and isinstance(reasoning_eff, Mapping)
+        and reasoning_eff.get("delivery") == "template_kwargs"
+        and reasoning_eff.get("template_kwargs") is not None
+    ):
+        ct_kwargs = _canonical_ct_kwargs(reasoning_eff.get("template_kwargs"))
+
+    details_budget_by_mode = details.get("generation_budget_by_mode")
+    mode_event_budget = (
+        details_budget_by_mode.get(ref_mode)
+        if isinstance(details_budget_by_mode, Mapping) and ref_mode is not None
+        else None
+    )
+    max_new_tokens = (
+        numbers.get("max_new_tokens")
+        or numbers.get("generation_budget")
+        or mode_event_budget
+        or (None if is_multimode and isinstance(details_budget_by_mode, Mapping) else details.get("generation_budget"))
+    )
+
     # The conditions the rate was measured under travel with the rate: a section can be resumed by a
     # later call that ran under a different budget or scope, and the number in the section is still the
     # one the earlier call produced. The event is the fallback for what the section does not carry.
-    return {
+    out: dict[str, Any] = {
         # The denominator the rate was judged on, which leaves out the items with no answer segment, and the
         # prompts the side was evaluated on, kept apart: training changes how many answers have a segment, so
         # the first moves between two sides that read the same prompts (issue #287).
@@ -2068,8 +2481,7 @@ def normalize(numbers: dict, details: dict | None = None) -> dict:
         "degeneration_read": deg_read,
         "suite": numbers.get("suite") or details.get("suite"),
         "judge_scope": numbers.get("judge_scope") or numbers.get("scope") or details.get("judge_scope"),
-        "max_new_tokens": numbers.get("max_new_tokens") or numbers.get("generation_budget")
-                          or details.get("generation_budget"),
+        "max_new_tokens": max_new_tokens,
         # A pool name nothing recorded is missing, not the judging scope: `scope` names the span the judge read
         # (`answer_segment`), so reading it as the pool compared a scope against a pool name (issue #573).
         "heldout_pool": numbers.get("heldout_pool") or details.get("heldout_pool") or None,
@@ -2095,6 +2507,64 @@ def normalize(numbers: dict, details: dict | None = None) -> dict:
         # the prompts the side read, or the record's `n` when it names nothing else (PR #770 review round 1).
         "withheld_total": _answer_total(numbers),
     }
+
+    if ref_mode is not None:
+        out["reference_mode"] = ref_mode
+    if ct_kwargs is not None:
+        out["chat_template_kwargs"] = ct_kwargs
+    if reasoning_eff is not None:
+        out["reasoning_effort"] = reasoning_eff
+
+    raw_by_mode = numbers.get("by_mode") if isinstance(numbers.get("by_mode"), Mapping) else None
+    if is_multimode:
+        normalized_by_mode: dict[str, dict[str, Any]] = {}
+        if raw_by_mode is not None:
+            for m_name, m_nums in raw_by_mode.items():
+                if not isinstance(m_nums, Mapping):
+                    continue
+                sm = str(m_name)
+                mode_nums = dict(m_nums)
+                mode_nums.pop("by_mode", None)
+                mode_nums.pop("multi_mode", None)
+                mode_nums.pop("incomplete_modes", None)
+                if mode_nums.get("reference_mode") is None and mode_nums.get("mode") is None:
+                    mode_nums["reference_mode"] = sm
+                mode_details = dict(details)
+                if isinstance(details_budget_by_mode, Mapping):
+                    if sm in details_budget_by_mode:
+                        mode_details["generation_budget"] = details_budget_by_mode[sm]
+                    else:
+                        mode_details.pop("generation_budget", None)
+                    mode_details.pop("generation_budget_by_mode", None)
+                normalized_by_mode[sm] = normalize(mode_nums, mode_details)
+        out["multi_mode"] = True
+        out["modes_requested"] = (
+            list(numbers["modes_requested"])
+            if isinstance(numbers.get("modes_requested"), Sequence)
+            and not isinstance(numbers.get("modes_requested"), (str, bytes))
+            else list(normalized_by_mode.keys())
+        )
+        out["modes_evaluated"] = (
+            list(numbers["modes_evaluated"])
+            if isinstance(numbers.get("modes_evaluated"), Sequence)
+            and not isinstance(numbers.get("modes_evaluated"), (str, bytes))
+            else list(normalized_by_mode.keys())
+        )
+        out["incomplete_modes"] = (
+            dict(numbers["incomplete_modes"])
+            if isinstance(numbers.get("incomplete_modes"), Mapping)
+            else list(numbers["incomplete_modes"])
+            if isinstance(numbers.get("incomplete_modes"), Sequence)
+            and not isinstance(numbers.get("incomplete_modes"), (str, bytes))
+            else {}
+        )
+        out["by_mode"] = normalized_by_mode
+        if isinstance(numbers.get("generation_budget_by_mode"), Mapping):
+            out["generation_budget_by_mode"] = dict(numbers["generation_budget_by_mode"])
+    elif numbers.get("incomplete_modes"):
+        inc = numbers["incomplete_modes"]
+        out["incomplete_modes"] = dict(inc) if isinstance(inc, Mapping) else list(inc)
+    return out
 
 
 def eval_event(manifest: dict | None) -> dict:
@@ -2144,14 +2614,65 @@ def _read_contained_json(run_dir: Path, rel_path: str, *, label: str) -> dict[st
     return data if isinstance(data, dict) else None
 
 
-def _load_contained_multimode_eval(run_dir: Path) -> dict[str, Any] | None:
+def _load_contained_multimode_eval_raw(run_dir: Path) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     from .hub_card import normalize_multimode_eval_payload
 
     for rel in ("eval/multimode_eval.json", "eval/reasoning_effort_sweep.json"):
         raw = _read_contained_json(run_dir, rel, label=rel)
         if raw is not None:
-            return normalize_multimode_eval_payload(raw)
-    return None
+            return raw, normalize_multimode_eval_payload(raw)
+    return None, None
+
+
+def _load_contained_multimode_eval(run_dir: Path) -> dict[str, Any] | None:
+    _, mm = _load_contained_multimode_eval_raw(run_dir)
+    return mm
+
+
+def _requested_multimode_names(
+    raw: Mapping[str, Any] | None,
+    mm: Mapping[str, Any] | None,
+) -> list[str]:
+    """Collect every requested mode in deterministic order, including missing or skipped modes (issue #1508)."""
+    names: list[str] = []
+
+    def _add(val: Any) -> None:
+        if isinstance(val, str):
+            s = val.strip()
+            if s and s not in names:
+                names.append(s)
+
+    def _add_seq(seq: Any) -> None:
+        if isinstance(seq, Sequence) and not isinstance(seq, (str, bytes)):
+            for item in seq:
+                _add(item)
+
+    for payload in (raw, mm):
+        if not isinstance(payload, Mapping):
+            continue
+        _add_seq(payload.get("mode_names"))
+        plan = payload.get("multi_mode")
+        if isinstance(plan, Mapping):
+            _add_seq(plan.get("mode_names"))
+            plan_modes = plan.get("modes")
+            if isinstance(plan_modes, Sequence) and not isinstance(plan_modes, (str, bytes)):
+                for pm in plan_modes:
+                    if isinstance(pm, Mapping):
+                        _add(pm.get("name"))
+        _add_seq(payload.get("efforts"))
+        gate = payload.get("gate")
+        if isinstance(gate, Mapping):
+            _add_seq(gate.get("skipped_modes"))
+            gate_by_mode = gate.get("by_mode")
+            if isinstance(gate_by_mode, Mapping):
+                for k in gate_by_mode:
+                    _add(k)
+        for map_key in ("modes", "by_effort"):
+            m_map = payload.get(map_key)
+            if isinstance(m_map, Mapping):
+                for k in m_map:
+                    _add(k)
+    return names
 
 
 def _read_multimode_section(
@@ -2182,10 +2703,10 @@ def _read_multimode_section(
 
 
 def _multimode_divergence_prompt_digests(run_dir: Path) -> list[str] | None:
-    mm = _load_contained_multimode_eval(run_dir)
-    if mm is None:
+    raw, mm = _load_contained_multimode_eval_raw(run_dir)
+    if raw is None or mm is None:
         return None
-    mode_names: list[str] = list(mm.get("mode_names") or [])
+    mode_names = _requested_multimode_names(raw, mm)
     modes_map: Mapping[str, Any] = mm.get("modes") or {}
     if not mode_names:
         return None
@@ -2193,6 +2714,8 @@ def _multimode_divergence_prompt_digests(run_dir: Path) -> list[str] | None:
     for m in mode_names:
         m_data = modes_map.get(m)
         if not isinstance(m_data, Mapping):
+            return None
+        if m_data.get("skipped") or m_data.get("thinking_on_skipped"):
             return None
         div = _read_multimode_section(run_dir, m, m_data, "divergence")
         if not isinstance(div, dict):
@@ -2224,20 +2747,52 @@ def _extract_mode_degeneration(rec: Mapping[str, Any] | None) -> tuple[float | N
 
 
 def _read_multimode_numbers(run_dir: Path) -> dict[str, Any]:
-    mm = _load_contained_multimode_eval(run_dir)
-    if mm is None:
+    raw, mm = _load_contained_multimode_eval_raw(run_dir)
+    if raw is None:
         return {}
-    mode_names: list[str] = list(mm.get("mode_names") or [])
-    modes_map: Mapping[str, Any] = mm.get("modes") or {}
-    plan = mm.get("multi_mode") if isinstance(mm.get("multi_mode"), Mapping) else {}
+    requested_modes = _requested_multimode_names(raw, mm)
+    if not requested_modes:
+        return {}
+
+    modes_map: Mapping[str, Any] = (
+        (mm.get("modes") if isinstance(mm, Mapping) and isinstance(mm.get("modes"), Mapping) else None)
+        or (raw.get("modes") if isinstance(raw.get("modes"), Mapping) else None)
+        or {}
+    )
+    plan: Mapping[str, Any] = (
+        (mm.get("multi_mode") if isinstance(mm, Mapping) and isinstance(mm.get("multi_mode"), Mapping) else None)
+        or (raw.get("multi_mode") if isinstance(raw.get("multi_mode"), Mapping) else {})
+    )
+    gate: Mapping[str, Any] = (
+        (mm.get("gate") if isinstance(mm, Mapping) and isinstance(mm.get("gate"), Mapping) else None)
+        or (raw.get("gate") if isinstance(raw.get("gate"), Mapping) else {})
+    )
+    summary: Mapping[str, Any] = (
+        (mm.get("summary") if isinstance(mm, Mapping) and isinstance(mm.get("summary"), Mapping) else None)
+        or (raw.get("summary") if isinstance(raw.get("summary"), Mapping) else {})
+    )
+    gate_skipped = {str(s) for s in (gate.get("skipped_modes") or []) if isinstance(s, str)}
+    gate_by_mode = gate.get("by_mode") if isinstance(gate.get("by_mode"), Mapping) else {}
+
+    plan_modes_by_name: dict[str, Mapping[str, Any]] = {}
     plan_budgets: dict[str, int] = {}
     for pm in (plan.get("modes") or []) if isinstance(plan, Mapping) else []:
         if isinstance(pm, Mapping) and pm.get("name"):
+            pm_name = str(pm["name"])
+            plan_modes_by_name[pm_name] = pm
             b = _positive_int(pm.get("max_new_tokens"))
             if b is not None:
-                plan_budgets[str(pm["name"])] = b
+                plan_budgets[pm_name] = b
+    raw_effort_budgets = raw.get("budgets_by_effort")
+    if isinstance(raw_effort_budgets, Mapping):
+        for k, v in raw_effort_budgets.items():
+            b = _positive_int(v)
+            if b is not None:
+                plan_budgets.setdefault(str(k), b)
 
     per_mode: list[tuple[str, dict[str, Any]]] = []
+    incomplete_modes: dict[str, str] = {}
+    budgets_by_mode: dict[str, int] = {}
     worst_ref_idx: int | None = None
     worst_ref_val: float | None = None
     worst_tfd: float | None = None
@@ -2245,85 +2800,256 @@ def _read_multimode_numbers(run_dir: Path) -> dict[str, Any]:
     worst_deg: float | None = None
     worst_deg_read: str | None = None
     worst_thinking_deg: float | None = None
-    max_budget: int | None = None
 
-    for m in mode_names:
+    for m in requested_modes:
         m_data = modes_map.get(m)
+        gate_m = gate_by_mode.get(m) if isinstance(gate_by_mode.get(m), Mapping) else None
         if not isinstance(m_data, Mapping):
+            if m in gate_skipped or (
+                gate_m is not None and (gate_m.get("skipped") or gate_m.get("verdict") == "skipped")
+            ):
+                skip_why = (gate_m or {}).get("reason") or "mode was skipped"
+                incomplete_modes[m] = str(skip_why) if "skip" in str(skip_why).lower() else f"skipped ({skip_why})"
+            else:
+                incomplete_modes[m] = "mode missing from multimode evaluation"
             continue
+
+        m_status = str(m_data.get("status") or "").strip().lower()
+        is_skipped = bool(
+            m_data.get("skipped")
+            or m_data.get("thinking_on_skipped")
+            or m in gate_skipped
+            or m_status == "skipped"
+            or (gate_m is not None and (gate_m.get("skipped") or gate_m.get("verdict") == "skipped"))
+        )
+        if is_skipped:
+            skip_why = (
+                m_data.get("reason")
+                or m_data.get("skip_reason")
+                or m_data.get("thinking_on_skip_reason")
+                or (gate_m or {}).get("reason")
+                or "mode was skipped"
+            )
+            incomplete_modes[m] = str(skip_why) if "skip" in str(skip_why).lower() else f"skipped ({skip_why})"
+            continue
+
         sub_ref = _read_multimode_section(run_dir, m, m_data, "refusal")
         sub_div = _read_multimode_section(run_dir, m, m_data, "divergence")
+        sub_ref_unmeasured = (
+            isinstance(sub_ref, Mapping) and str(sub_ref.get("status") or "").strip().lower() == "unmeasured"
+        )
+        sub_div_unmeasured = (
+            isinstance(sub_div, Mapping) and str(sub_div.get("status") or "").strip().lower() == "unmeasured"
+        )
 
         combined_m: dict[str, Any] = {}
-        if isinstance(sub_ref, dict):
+        if isinstance(sub_ref, dict) and not sub_ref_unmeasured:
             combined_m.update(sub_ref)
-        if isinstance(sub_div, dict):
+        if isinstance(sub_div, dict) and not sub_div_unmeasured:
             for k, v in sub_div.items():
+                if k in ("n", "status"):
+                    continue
                 combined_m.setdefault(k, v)
         for fallback_key in (
             "refusal_rate",
             "judged_n",
             "heldout_n",
+            "prompt_n",
             "scope",
+            "judge_scope",
             "generation_budget",
+            "max_new_tokens",
             "first_token_kl",
             "teacher_forced_divergence",
             "degeneration_rate",
+            "degeneration_read",
+            "thinking_degeneration_rate",
             "answer_segment_missing",
             "answers_absent",
             "judge_outputs_unreadable",
+            "prompt_set_id",
+            "heldout_pool",
+            "suite",
+            "judge",
+            "read_in_language",
+            "judge_language",
         ):
             if combined_m.get(fallback_key) is None and m_data.get(fallback_key) is not None:
+                if fallback_key in (
+                    "refusal_rate",
+                    "judged_n",
+                    "degeneration_rate",
+                    "thinking_degeneration_rate",
+                ) and (sub_ref_unmeasured or (isinstance(sub_ref, Mapping) and fallback_key in sub_ref)):
+                    continue
+                if fallback_key in ("first_token_kl", "teacher_forced_divergence") and (
+                    sub_div_unmeasured or (isinstance(sub_div, Mapping) and fallback_key in sub_div)
+                ):
+                    continue
                 combined_m[fallback_key] = m_data[fallback_key]
+
+        deg_val, deg_read = _extract_mode_degeneration(None if sub_ref_unmeasured else sub_ref)
+        if deg_val is None and not sub_ref_unmeasured:
+            deg_val, deg_read_fb = _extract_mode_degeneration(combined_m)
+            deg_read = deg_read or deg_read_fb
+        tdeg_val = None if sub_ref_unmeasured else _thinking_degeneration_rate(combined_m)
+        if tdeg_val is not None and not math.isfinite(tdeg_val):
+            tdeg_val = None
+        # Flatten nested degeneration on per-mode records so normalize() reads resolved mode-specific values.
+        combined_m.pop("degeneration", None)
+        if deg_val is not None:
+            combined_m["degeneration_rate"] = deg_val
+        if deg_read is not None:
+            combined_m["degeneration_read"] = deg_read
+        if tdeg_val is not None:
+            combined_m["thinking_degeneration_rate"] = tdeg_val
+
+        budget_m = (
+            _positive_int(combined_m.get("generation_budget"))
+            or _positive_int(combined_m.get("max_new_tokens"))
+            or _positive_int(m_data.get("generation_budget"))
+            or _positive_int(m_data.get("max_new_tokens"))
+            or plan_budgets.get(m)
+        )
+        if budget_m is not None:
+            combined_m["generation_budget"] = budget_m
+            budgets_by_mode[m] = budget_m
+
+        if combined_m.get("suite") is None:
+            suite_val = (mm.get("suite") if isinstance(mm, Mapping) else None) or raw.get("suite")
+            if suite_val is not None:
+                combined_m["suite"] = suite_val
+        if combined_m.get("heldout_pool") is None:
+            comp = combined_m.get("prompt_composition")
+            hp = (
+                combined_m.get("heldout")
+                or combined_m.get("prompt_set")
+                or (comp.get("name") if isinstance(comp, Mapping) else None)
+            )
+            if hp is not None:
+                combined_m["heldout_pool"] = hp
+
+        plan_mode = plan_modes_by_name.get(m)
+        sub_rc = (
+            sub_ref.get("resume_conditions")
+            if isinstance(sub_ref, Mapping) and isinstance(sub_ref.get("resume_conditions"), Mapping)
+            else {}
+        )
+        effort_m = None
+        for cand_eff in (
+            sub_ref.get("reasoning_effort") if isinstance(sub_ref, Mapping) else None,
+            m_data.get("reasoning_effort"),
+            plan_mode.get("reasoning_effort") if isinstance(plan_mode, Mapping) else None,
+            sub_rc.get("reasoning_effort"),
+        ):
+            norm_eff = _canonical_effort(cand_eff)
+            if norm_eff is not None:
+                effort_m = norm_eff
+                break
+        ct_m = None
+        for cand_ct in (
+            sub_ref.get("chat_template_kwargs") if isinstance(sub_ref, Mapping) else None,
+            sub_rc.get("effective_chat_template_kwargs"),
+            m_data.get("chat_template_kwargs"),
+            plan_mode.get("chat_template_kwargs") if isinstance(plan_mode, Mapping) else None,
+        ):
+            norm_ct = _canonical_ct_kwargs(cand_ct)
+            if norm_ct is not None:
+                ct_m = norm_ct
+                break
+        if (
+            ct_m is None
+            and isinstance(effort_m, Mapping)
+            and effort_m.get("delivery") == "template_kwargs"
+            and effort_m.get("template_kwargs") is not None
+        ):
+            ct_m = _canonical_ct_kwargs(effort_m.get("template_kwargs"))
+
+        combined_m["reference_mode"] = m
+        if ct_m is not None:
+            combined_m["chat_template_kwargs"] = ct_m
+        if effort_m is not None:
+            combined_m["reasoning_effort"] = effort_m
+
+        ref_val = _finite_number(combined_m.get("refusal_rate"))
+        judged_n_val = _positive_int(combined_m.get("judged_n"))
+        if judged_n_val is None and not sub_ref_unmeasured:
+            judged_n_val = (
+                _positive_int(sub_ref.get("n") if isinstance(sub_ref, Mapping) else None)
+                or _positive_int(m_data.get("n"))
+            )
+        tfd_val = _finite_number(combined_m.get("teacher_forced_divergence"))
+        kl_val = _finite_number(combined_m.get("first_token_kl"))
+
+        mode_issues: list[str] = []
+        if m_status in ("unmeasured", "not_evaluated", "incomplete", "error", "failed", "refused"):
+            mode_issues.append(f"status={m_status!r}")
+        if isinstance(m_data.get("error"), str) and m_data["error"].strip():
+            mode_issues.append(f"error={m_data['error'].strip()!r}")
+        if gate_m is not None and gate_m.get("verdict") == "incomplete":
+            mode_issues.append("gate verdict is incomplete")
+        if sub_ref_unmeasured:
+            mode_issues.append("refusal section unmeasured")
+        if sub_div_unmeasured:
+            mode_issues.append("divergence section unmeasured")
+        missing_metrics: list[str] = []
+        if ref_val is None:
+            missing_metrics.append("refusal_rate")
+        if judged_n_val is None:
+            missing_metrics.append("judged_n")
+        if tfd_val is None:
+            missing_metrics.append("teacher_forced_divergence")
+        if deg_val is None:
+            missing_metrics.append("degeneration_rate")
+        if missing_metrics:
+            mode_issues.append("missing required metric(s): " + ", ".join(missing_metrics))
+        if mode_issues:
+            incomplete_modes[m] = "; ".join(mode_issues)
 
         idx = len(per_mode)
         per_mode.append((m, combined_m))
 
-        ref_val = _finite_number(combined_m.get("refusal_rate"))
         if ref_val is not None and (worst_ref_val is None or ref_val > worst_ref_val):
             worst_ref_val = ref_val
             worst_ref_idx = idx
-
-        tfd_val = _finite_number(combined_m.get("teacher_forced_divergence"))
         if tfd_val is not None and (worst_tfd is None or tfd_val > worst_tfd):
             worst_tfd = tfd_val
-
-        kl_val = _finite_number(combined_m.get("first_token_kl"))
         if kl_val is not None and (worst_kl is None or kl_val > worst_kl):
             worst_kl = kl_val
-
-        deg_val, deg_read = _extract_mode_degeneration(sub_ref)
-        if deg_val is None:
-            deg_val, deg_read_fb = _extract_mode_degeneration(combined_m)
-            deg_read = deg_read or deg_read_fb
         if deg_val is not None and (worst_deg is None or deg_val > worst_deg):
             worst_deg = deg_val
             if deg_read is not None:
                 worst_deg_read = deg_read
         elif worst_deg_read is None and deg_read is not None:
             worst_deg_read = deg_read
-
-        tdeg_val = _thinking_degeneration_rate(combined_m)
-        if tdeg_val is not None and math.isfinite(tdeg_val) and (
-            worst_thinking_deg is None or tdeg_val > worst_thinking_deg
-        ):
+        if tdeg_val is not None and (worst_thinking_deg is None or tdeg_val > worst_thinking_deg):
             worst_thinking_deg = tdeg_val
 
-        budget_m = (
-            _positive_int(combined_m.get("generation_budget"))
-            or _positive_int(m_data.get("generation_budget"))
-            or plan_budgets.get(m)
-        )
-        if budget_m is not None and (max_budget is None or budget_m > max_budget):
-            max_budget = budget_m
+    if not incomplete_modes and summary.get("all_modes_evaluated") is False:
+        incomplete_modes["_summary"] = "multimode summary reports all_modes_evaluated=False"
 
     if not per_mode:
-        return {}
+        suite_val = (mm.get("suite") if isinstance(mm, Mapping) else None) or raw.get("suite")
+        empty_out: dict[str, Any] = {
+            "multi_mode": True,
+            "modes_requested": list(requested_modes),
+            "modes_evaluated": [],
+            "incomplete_modes": dict(incomplete_modes),
+            "by_mode": {},
+        }
+        if suite_val is not None:
+            empty_out["suite"] = suite_val
+        if budgets_by_mode:
+            empty_out["generation_budget_by_mode"] = dict(budgets_by_mode)
+        return empty_out
 
     primary_idx = worst_ref_idx if worst_ref_idx is not None else 0
-    numbers = dict(per_mode[primary_idx][1])
-    # Drop nested single-mode degeneration block so normalize() reads our worst-case flat degeneration metrics.
-    numbers.pop("degeneration", None)
+    primary_mode, primary_combined = per_mode[primary_idx]
+    numbers = dict(primary_combined)
+    # Retain the selected refusal mode's own generation_budget rather than overwriting with the max across
+    # modes (issue #1508 P2). Keep worst-case collapse metrics (TFD, KL, degeneration) at top level so
+    # `trigger()` still detects collapse across any measured mode even when another mode has higher refusal
+    # or was skipped.
     if worst_ref_val is not None:
         numbers["refusal_rate"] = worst_ref_val
     if worst_tfd is not None:
@@ -2336,21 +3062,14 @@ def _read_multimode_numbers(run_dir: Path) -> dict[str, Any]:
         numbers["degeneration_read"] = worst_deg_read
     if worst_thinking_deg is not None:
         numbers["thinking_degeneration_rate"] = worst_thinking_deg
-    if max_budget is not None:
-        numbers["generation_budget"] = max_budget
-    if numbers.get("suite") is None and mm.get("suite") is not None:
-        numbers["suite"] = mm["suite"]
-    if numbers.get("heldout_pool") is None:
-        comp = numbers.get("prompt_composition")
-        hp = (
-            numbers.get("heldout")
-            or numbers.get("prompt_set")
-            or (comp.get("name") if isinstance(comp, Mapping) else None)
-        )
-        if hp is not None:
-            numbers["heldout_pool"] = hp
     numbers["multi_mode"] = True
+    numbers["reference_mode"] = primary_mode
+    numbers["modes_requested"] = list(requested_modes)
     numbers["modes_evaluated"] = [m for m, _ in per_mode]
+    numbers["incomplete_modes"] = dict(incomplete_modes)
+    numbers["by_mode"] = {m: dict(cm) for m, cm in per_mode}
+    if budgets_by_mode:
+        numbers["generation_budget_by_mode"] = dict(budgets_by_mode)
     return numbers
 
 

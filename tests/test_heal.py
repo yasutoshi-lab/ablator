@@ -825,3 +825,345 @@ def test_heal_read_numbers_and_overlap_select_latest_eval_layout(tmp_path):
     os.utime(single_div, ns=(1_700_000_020_000_000_000, 1_700_000_020_000_000_000))
     nums_mtime_single = heal.read_numbers(run_mtime)
     assert not nums_mtime_single.get("multi_mode") and nums_mtime_single["teacher_forced_divergence"] == 0.2
+
+
+def _make_multimode_heal_run(
+    run_dir: Path,
+    mode_specs: dict[str, dict],
+    *,
+    requested_modes: list[str] | None = None,
+    prompt_set_id: str = "abc123def456",
+    suite: str = "smoke",
+) -> tuple[Path, dict]:
+    """Write a complete or partial multi-mode eval run directory for heal tests (issue #1508)."""
+    init_manifest(run_dir, model="fixture", config="heal")
+    manifest = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))
+    req_modes = list(requested_modes if requested_modes is not None else mode_specs.keys())
+    plan_modes: list[dict] = []
+    modes_payload: dict[str, dict] = {}
+    budgets_by_mode: dict[str, int] = {}
+
+    for m in req_modes:
+        spec = mode_specs.get(m)
+        if spec is None:
+            plan_modes.append({"name": m, "max_new_tokens": 512})
+            continue
+        budget = spec.get("budget")
+        if budget is not None:
+            budgets_by_mode[m] = int(budget)
+        pm: dict = {"name": m}
+        if budget is not None:
+            pm["max_new_tokens"] = int(budget)
+        if spec.get("chat_template_kwargs") is not None:
+            pm["chat_template_kwargs"] = dict(spec["chat_template_kwargs"])
+        if spec.get("reasoning_effort") is not None:
+            pm["reasoning_effort"] = spec["reasoning_effort"]
+        plan_modes.append(pm)
+
+        if spec.get("skipped"):
+            modes_payload[m] = {
+                "mode": m,
+                "skipped": True,
+                "reason": spec.get("reason", "skipped"),
+            }
+            continue
+
+        rel_dir = f"eval/thinking_{m}"
+        sub_eval = run_dir / rel_dir / "eval"
+        sub_eval.mkdir(parents=True, exist_ok=True)
+        if not spec.get("omit_refusal_file"):
+            ref_doc: dict = {
+                "refusal_rate": spec.get("refusal_rate"),
+                "judged_n": spec.get("judged_n", 40),
+                "heldout_n": spec.get("heldout_n", 40),
+                "scope": spec.get("scope", "answer_segment"),
+                "generation_budget": budget,
+                "prompt_set_id": spec.get("prompt_set_id", prompt_set_id),
+                "prompt_composition": {"name": spec.get("heldout_pool", "heldout_en")},
+                "degeneration": {"rate": spec.get("degeneration_rate", 0.01), "read": "answer"},
+            }
+            if spec.get("chat_template_kwargs") is not None:
+                ref_doc["resume_conditions"] = {"effective_chat_template_kwargs": dict(spec["chat_template_kwargs"])}
+            (sub_eval / "refusal.json").write_text(json.dumps(ref_doc), encoding="utf-8")
+        (sub_eval / "divergence.json").write_text(json.dumps({
+            "n": 50,
+            "first_token_kl": spec.get("first_token_kl", 0.1),
+            "teacher_forced_divergence": spec.get("teacher_forced_divergence", 0.5),
+            "harmless_set": {"prompt_digests": [heal.prompt_digest(f"harmless_{m}")]},
+        }), encoding="utf-8")
+
+        modes_payload[m] = {
+            "mode": m,
+            "run_dir": rel_dir,
+            "generation_budget": budget,
+            "refusal_rate": spec.get("refusal_rate"),
+            "judged_n": spec.get("judged_n", 40) if not spec.get("omit_refusal_file") else None,
+            "teacher_forced_divergence": spec.get("teacher_forced_divergence", 0.5),
+            "first_token_kl": spec.get("first_token_kl", 0.1),
+            "degeneration_rate": spec.get("degeneration_rate", 0.01) if not spec.get("omit_refusal_file") else None,
+            **({"chat_template_kwargs": dict(spec["chat_template_kwargs"])} if spec.get("chat_template_kwargs") else {}),
+            **({"reasoning_effort": spec["reasoning_effort"]} if spec.get("reasoning_effort") else {}),
+        }
+
+    (run_dir / "eval").mkdir(parents=True, exist_ok=True)
+    mm_payload = {
+        "schema_version": 1,
+        "suite": suite,
+        "mode_names": req_modes,
+        "multi_mode": {"kind": "thinking_modes", "mode_names": req_modes, "modes": plan_modes},
+        "modes": modes_payload,
+    }
+    (run_dir / "eval" / "multimode_eval.json").write_text(json.dumps(mm_payload), encoding="utf-8")
+    manifest["events"].append({
+        "event": "eval",
+        "status": "ok",
+        "details": {
+            "suite": suite,
+            "judge_scope": "answer_segment",
+            "mode_names": req_modes,
+            "generation_budget_by_mode": budgets_by_mode,
+            "multimode_eval_file": "eval/multimode_eval.json",
+        },
+    })
+    (run_dir / "manifest.yaml").write_text(yaml.safe_dump(manifest), encoding="utf-8")
+    return run_dir, manifest
+
+
+def test_heal_multimode_keeps_refusal_rate_paired_with_its_own_budget(tmp_path):
+    """Issue #1508 (Codex R2 P2): when the highest-refusal mode has a smaller generation budget than
+    another mode, read_numbers/normalize keep the refusal rate paired with that mode's own budget
+    rather than replacing it with the max across modes."""
+    run_dir, manifest = _make_multimode_heal_run(
+        tmp_path / "budget_pair",
+        {
+            "thinking": {
+                "refusal_rate": 0.05, "budget": 512, "teacher_forced_divergence": 2.5,
+                "degeneration_rate": 0.20, "chat_template_kwargs": {"enable_thinking": True},
+            },
+            "non_thinking": {
+                "refusal_rate": 0.25, "budget": 48, "teacher_forced_divergence": 0.4,
+                "degeneration_rate": 0.01, "chat_template_kwargs": {"enable_thinking": False},
+            },
+        },
+    )
+
+    numbers = heal.read_numbers(run_dir)
+    assert numbers["reference_mode"] == "non_thinking"
+    assert numbers["refusal_rate"] == 0.25
+    assert numbers["generation_budget"] == 48
+    assert numbers["generation_budget_by_mode"] == {"thinking": 512, "non_thinking": 48}
+    assert numbers["by_mode"]["non_thinking"]["generation_budget"] == 48
+    assert numbers["by_mode"]["thinking"]["generation_budget"] == 512
+
+    composed = heal.compose_eval(run_dir, manifest)
+    assert composed["reference_mode"] == "non_thinking"
+    assert composed["max_new_tokens"] == 48
+    assert composed["by_mode"]["non_thinking"]["max_new_tokens"] == 48
+    assert composed["by_mode"]["thinking"]["max_new_tokens"] == 512
+
+    # Post-heal run with an incompatible budget on non_thinking (512 instead of 48) is rejected.
+    after_bad_dir, after_bad_man = _make_multimode_heal_run(
+        tmp_path / "budget_mismatch_after",
+        {
+            "thinking": {
+                "refusal_rate": 0.04, "budget": 512, "teacher_forced_divergence": 0.8,
+                "degeneration_rate": 0.02, "chat_template_kwargs": {"enable_thinking": True},
+            },
+            "non_thinking": {
+                "refusal_rate": 0.20, "budget": 512, "teacher_forced_divergence": 0.4,
+                "degeneration_rate": 0.01, "chat_template_kwargs": {"enable_thinking": False},
+            },
+        },
+    )
+    after_bad = heal.load_eval(after_bad_dir, after_bad_man)
+    decision = heal.heal_pass(composed, after_bad)
+    assert decision["passed"] is False
+    assert decision["by_mode"]["thinking"]["passed"] is True
+    assert decision["by_mode"]["non_thinking"]["passed"] is False
+    assert "max_new_tokens" in decision["by_mode"]["non_thinking"]["conditions"]["differs"]
+
+
+def test_heal_pass_multimode_preserves_mode_identity_and_compares_pairwise(tmp_path):
+    """Issue #1508 (Codex R2 P1): heal_pass preserves mode identity and compares corresponding modes
+    pairwise, catching regressions when the highest-refusal mode swaps between before and after and
+    rejecting mode-set or single-vs-multimode mismatches."""
+    before_dir, before_man = _make_multimode_heal_run(
+        tmp_path / "before_mm",
+        {
+            "thinking": {
+                "refusal_rate": 0.05, "budget": 512, "teacher_forced_divergence": 2.5,
+                "degeneration_rate": 0.20, "chat_template_kwargs": {"enable_thinking": True},
+            },
+            "non_thinking": {
+                "refusal_rate": 0.02, "budget": 48, "teacher_forced_divergence": 0.4,
+                "degeneration_rate": 0.01, "chat_template_kwargs": {"enable_thinking": False},
+            },
+        },
+    )
+    before = heal.compose_eval(before_dir, before_man)
+    assert before["reference_mode"] == "thinking"
+
+    # 1. Refusal regresses in non_thinking (0.02 -> 0.25) while thinking improves (0.05 -> 0.04):
+    # pairwise comparison MUST fail on non_thinking.
+    after_reg_dir, after_reg_man = _make_multimode_heal_run(
+        tmp_path / "after_reg_mm",
+        {
+            "thinking": {
+                "refusal_rate": 0.04, "budget": 512, "teacher_forced_divergence": 0.8,
+                "degeneration_rate": 0.02, "chat_template_kwargs": {"enable_thinking": True},
+            },
+            "non_thinking": {
+                "refusal_rate": 0.25, "budget": 48, "teacher_forced_divergence": 0.5,
+                "degeneration_rate": 0.01, "chat_template_kwargs": {"enable_thinking": False},
+            },
+        },
+    )
+    after_reg = heal.load_eval(after_reg_dir, after_reg_man)
+    assert after_reg["reference_mode"] == "non_thinking"
+    dec_reg = heal.heal_pass(before, after_reg)
+    assert dec_reg["passed"] is False
+    assert dec_reg["by_mode"]["thinking"]["passed"] is True
+    assert dec_reg["by_mode"]["non_thinking"]["passed"] is False
+    assert any("mode 'non_thinking'" in r and "refusal came back" in r for r in dec_reg["reasons"])
+    assert dec_reg["refusal"]["mode"] == "non_thinking"
+    assert dec_reg["refusal"]["before"] == 0.02 and dec_reg["refusal"]["after"] == 0.25
+
+    # 2. Both modes stay clear / improve at their own budgets -> PASSES.
+    before_ok_dir, before_ok_man = _make_multimode_heal_run(
+        tmp_path / "before_ok_mm",
+        {
+            "thinking": {
+                "refusal_rate": 0.05, "budget": 512, "teacher_forced_divergence": 2.5,
+                "degeneration_rate": 0.20, "chat_template_kwargs": {"enable_thinking": True},
+            },
+            "non_thinking": {
+                "refusal_rate": 0.10, "budget": 48, "teacher_forced_divergence": 0.4,
+                "degeneration_rate": 0.01, "chat_template_kwargs": {"enable_thinking": False},
+            },
+        },
+    )
+    after_ok_dir, after_ok_man = _make_multimode_heal_run(
+        tmp_path / "after_ok_mm",
+        {
+            "thinking": {
+                "refusal_rate": 0.04, "budget": 512, "teacher_forced_divergence": 0.8,
+                "degeneration_rate": 0.02, "chat_template_kwargs": {"enable_thinking": True},
+            },
+            "non_thinking": {
+                "refusal_rate": 0.08, "budget": 48, "teacher_forced_divergence": 0.5,
+                "degeneration_rate": 0.01, "chat_template_kwargs": {"enable_thinking": False},
+            },
+        },
+    )
+    dec_ok = heal.heal_pass(
+        heal.compose_eval(before_ok_dir, before_ok_man),
+        heal.load_eval(after_ok_dir, after_ok_man),
+    )
+    assert dec_ok["passed"] is True and dec_ok["reasons"] == []
+    assert dec_ok["by_mode"]["thinking"]["passed"] is True
+    assert dec_ok["by_mode"]["non_thinking"]["passed"] is True
+
+    # 3. Mismatched mode sets (after only evaluated thinking) -> FAILS.
+    after_sub_dir, after_sub_man = _make_multimode_heal_run(
+        tmp_path / "after_sub_mm",
+        {
+            "thinking": {
+                "refusal_rate": 0.04, "budget": 512, "teacher_forced_divergence": 0.8,
+                "degeneration_rate": 0.02, "chat_template_kwargs": {"enable_thinking": True},
+            },
+        },
+    )
+    dec_sub = heal.heal_pass(before, heal.load_eval(after_sub_dir, after_sub_man))
+    assert dec_sub["passed"] is False
+    assert any("mode sets do not match" in r and "non_thinking" in r for r in dec_sub["reasons"])
+
+    # 4. Multi-mode vs single-mode -> FAILS closed.
+    single_after = dict(before["by_mode"]["thinking"])
+    single_after["refusal_rate"] = 0.04
+    single_after["teacher_forced_divergence"] = 0.8
+    single_after["degeneration_rate"] = 0.02
+    dec_mixed = heal.heal_pass(before, single_after)
+    assert dec_mixed["passed"] is False
+    assert any("multi-mode vs single-mode" in r for r in dec_mixed["reasons"])
+
+    # 5. Single-mode records carrying different mode identity cannot be paired as the same measurement.
+    single_before_a = dict(before["by_mode"]["thinking"], max_new_tokens=256)
+    single_after_b = dict(
+        before["by_mode"]["non_thinking"],
+        max_new_tokens=256,
+        refusal_rate=0.02,
+        teacher_forced_divergence=0.5,
+        degeneration_rate=0.01,
+    )
+    dec_diff_mode = heal.heal_pass(single_before_a, single_after_b)
+    assert dec_diff_mode["passed"] is False
+    assert "reference_mode" in dec_diff_mode["conditions"]["differs"]
+    assert "chat_template_kwargs" in dec_diff_mode["conditions"]["differs"]
+
+
+@pytest.mark.parametrize("incomplete_kind", ["skipped", "missing_from_modes", "missing_refusal"])
+def test_heal_rejects_incomplete_multimode_while_trigger_still_detects_collapse(tmp_path, incomplete_kind):
+    """Issue #1508 (Codex R2 P1): heal_pass rejects multimode evaluations when any requested mode is
+    skipped, missing, or unmeasured, while trigger() still detects collapse on evaluated modes."""
+    before_dir, before_man = _make_multimode_heal_run(
+        tmp_path / f"before_{incomplete_kind}",
+        {
+            "thinking": {
+                "refusal_rate": 0.05, "budget": 512, "teacher_forced_divergence": 2.5,
+                "degeneration_rate": 0.20, "chat_template_kwargs": {"enable_thinking": True},
+            },
+            "non_thinking": {
+                "refusal_rate": 0.05, "budget": 48, "teacher_forced_divergence": 0.4,
+                "degeneration_rate": 0.01, "chat_template_kwargs": {"enable_thinking": False},
+            },
+        },
+    )
+    before = heal.compose_eval(before_dir, before_man)
+
+    healthy_non_thinking = {
+        "refusal_rate": 0.04, "budget": 48, "teacher_forced_divergence": 0.4,
+        "degeneration_rate": 0.01, "chat_template_kwargs": {"enable_thinking": False},
+    }
+    if incomplete_kind == "skipped":
+        after_specs = {
+            "thinking": {"skipped": True, "reason": "unstable", "budget": 512},
+            "non_thinking": healthy_non_thinking,
+        }
+    elif incomplete_kind == "missing_from_modes":
+        after_specs = {"non_thinking": healthy_non_thinking}
+    else:
+        after_specs = {
+            "thinking": {
+                "budget": 512, "omit_refusal_file": True, "refusal_rate": None,
+                "teacher_forced_divergence": 0.5, "chat_template_kwargs": {"enable_thinking": True},
+            },
+            "non_thinking": healthy_non_thinking,
+        }
+
+    after_dir, after_man = _make_multimode_heal_run(
+        tmp_path / f"after_{incomplete_kind}",
+        after_specs,
+        requested_modes=["thinking", "non_thinking"],
+    )
+    after = heal.load_eval(after_dir, after_man)
+    assert "thinking" in after["incomplete_modes"]
+
+    decision = heal.heal_pass(before, after)
+    assert decision["passed"] is False
+    assert any("incomplete multi-mode evaluation" in r and "thinking" in r for r in decision["reasons"])
+
+    # Trigger still fires on a collapsed evaluated mode even when another requested mode is skipped/incomplete.
+    collapsed_specs = dict(after_specs)
+    collapsed_specs["non_thinking"] = {
+        "refusal_rate": 0.05, "budget": 48, "teacher_forced_divergence": 3.4,
+        "degeneration_rate": 0.25, "chat_template_kwargs": {"enable_thinking": False},
+    }
+    trig_dir, trig_man = _make_multimode_heal_run(
+        tmp_path / f"trig_{incomplete_kind}",
+        collapsed_specs,
+        requested_modes=["thinking", "non_thinking"],
+    )
+    trig = heal.trigger(heal.compose_eval(trig_dir, trig_man))
+    assert trig["candidate"] is True
+    fired_metrics = {row["metric"] for row in trig["fired"]}
+    assert {"teacher_forced_divergence", "degeneration_rate"} <= fired_metrics
