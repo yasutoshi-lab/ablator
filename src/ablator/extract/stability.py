@@ -25,6 +25,8 @@ import random
 
 import torch
 
+from .direction import float64_compute_device, to_float64_compute
+
 # The rule: a K counts as stable when the K-th principal angle clears this in every split. A
 # principal angle below this means the two halves found substantially different directions.
 STABLE_ABOVE = 0.85
@@ -42,10 +44,13 @@ def subspace_similarity(a: torch.Tensor, b: torch.Tensor) -> dict:
     give two angles of 1, while their top-1 subspaces are orthogonal directions. The decision is read
     against the top-k subspaces, so each k is computed from its own sub-Gram.
     """
-    gram = a.to(torch.float32) @ b.to(torch.float32).T
-    per_component = [float(gram[i].max()) for i in range(gram.shape[0])]
-    angles_by_k = {str(k): [float(v) for v in torch.linalg.svdvals(gram[:k, :k])]
-                   for k in range(1, gram.shape[0] + 1)}
+    work_device = float64_compute_device(a, b)
+    gram = to_float64_compute(a, device=work_device) @ to_float64_compute(b, device=work_device).T
+    per_component = [min(1.0, float(gram[i].abs().max().item())) for i in range(gram.shape[0])]
+    angles_by_k = {
+        str(k): [min(1.0, float(v)) for v in torch.linalg.svdvals(gram[:k, :k]).tolist()]
+        for k in range(1, gram.shape[0] + 1)
+    }
     return {"mean_best_match_cosine": sum(per_component) / len(per_component),
             "angles_by_k": angles_by_k,
             "principal_angle_cosines": angles_by_k[str(gram.shape[0])]}

@@ -26,7 +26,7 @@ import torch
 
 from ..provenance import real_device
 from ..evaluate.stats import bootstrap_ci, clears_floor, mean_floor, two_mean_floor
-from .direction import difference_of_means
+from .direction import difference_of_means, to_float64_compute
 from .residuals import build_texts, forward_no_cache_kwargs, render_pair, tokenize_rendered
 
 PROBE_POSITIONS = ("last_user_token", "just_before_generation")
@@ -644,10 +644,17 @@ def auroc(scores: list[float], labels: list[bool]) -> float | None:
     """The rank reading of the two groups, ties counted as half (issue #100).
 
     A group that is empty at this position carries no ranking, so this names None instead of reading a value: an
-    AUROC of 0 or 1 on one group is not a separation the probe measured.
+    AUROC of 0 or 1 on one group is not a separation the probe measured. Non-finite scores raise ``ValueError``
+    so NaN/Inf never fail open (issue #1510).
     """
+    score_list = [float(s) for s in scores]
+    label_list = [bool(lbl) for lbl in labels]
+    if len(score_list) != len(label_list):
+        raise ValueError(f"scores length ({len(score_list)}) must match labels length ({len(label_list)})")
+    if any(not math.isfinite(s) for s in score_list):
+        raise ValueError("scores must contain only finite values (issue #1510)")
     # O(N log N) Mann-Whitney U with mid-ranks for ties, matching the O(N^2) pairwise count (issue #1086).
-    paired = sorted(zip(scores, labels), key=lambda x: x[0])
+    paired = sorted(zip(score_list, label_list), key=lambda x: x[0])
     n_pos = sum(1 for _, lbl in paired if lbl)
     n_neg = len(paired) - n_pos
     if n_pos == 0 or n_neg == 0:
@@ -1098,8 +1105,10 @@ def cross_validated_probe(
             f"states rows ({int(states.shape[0])}) must match labels length ({len(y)}) (issue #1404)"
         )
 
+    x_cpu = to_float64_compute(states.detach(), device=torch.device("cpu"))
+    if not bool(torch.isfinite(x_cpu).all()):
+        raise ValueError("states must contain only finite values (issue #1510)")
     folds = make_cv_folds(y, cv_mode=cv_mode, group_ids=group_ids, n_splits=n_splits, seed=seed)
-    x_cpu = states.detach().to(device="cpu", dtype=torch.float64)
     y_tensor = torch.tensor(y, dtype=torch.bool)
 
     oof_scores: list[float | None] = [None] * len(y)

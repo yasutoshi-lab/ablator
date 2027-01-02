@@ -27,6 +27,8 @@ from typing import Any
 
 import torch
 
+from .direction import to_float64_compute
+
 FFN_SFR_COLLAPSE_THRESHOLD = 0.30
 DEFAULT_SPECTRUM_PERMUTATIONS = 100
 DEFAULT_SPECTRUM_NULL_QUANTILE = 0.95
@@ -59,6 +61,29 @@ def _round_value(v: float) -> float:
     if f == 0.0 or abs(f) >= 1e-3:
         return round(f, 6)
     return float(f"{f:.6g}")
+
+
+def _participation_ratio_from_svdvals(sv: torch.Tensor) -> float | None:
+    """Scale-invariant participation ratio ``(sum s_i^2)^2 / sum s_i^4`` in float64 (issue #1510).
+
+    Normalizes singular values by ``s_max`` before squaring so low-scale layers (e.g. ``sigma <= 1e-3``)
+    do not collapse under fixed absolute clamps or float32 underflow. Returns ``None`` when empty,
+    non-finite, or all-zero.
+    """
+    s64 = to_float64_compute(sv.detach(), device=torch.device("cpu"))
+    if s64.numel() == 0 or not bool(torch.isfinite(s64).all()):
+        return None
+    s64 = s64.clamp_min(0.0)
+    s_max = float(s64.max().item())
+    if s_max <= 0.0:
+        return None
+    s_norm = s64 / s_max
+    s2 = s_norm * s_norm
+    energy = float(s2.sum().item())
+    s4 = float((s2 * s2).sum().item())
+    if energy <= 0.0 or s4 <= 0.0:
+        return None
+    return (energy * energy) / s4
 
 
 def _sample_size_provenance(n_harmful: int, n_harmless: int, hidden_dim: int) -> dict[str, Any]:
@@ -206,8 +231,8 @@ def difference_spectrum(
             pooled_raw_f32 = torch.cat([h_chunk, hl_chunk], dim=1).to(torch.float32)  # (C, N_total, D)
             # Keep float64 reductions and quantiles on CPU so MPS-resident tensors never hit unsupported float64.
             obs_mean_shift = (
-                h_chunk.to(torch.float32).mean(dim=1).cpu().to(torch.float64)
-                - hl_chunk.to(torch.float32).mean(dim=1).cpu().to(torch.float64)
+                to_float64_compute(h_chunk.to(torch.float32).mean(dim=1), device=torch.device("cpu"))
+                - to_float64_compute(hl_chunk.to(torch.float32).mean(dim=1), device=torch.device("cpu"))
             ).norm(dim=-1)  # (C,)
 
             perms_dev = perms_cpu.to(device=pooled_centered.device)
@@ -229,10 +254,16 @@ def difference_spectrum(
                     .clamp_min(0.0)
                     .reshape(c_len, p_len, -1)
                 )
-                null_chunks.append(s_perm.cpu().to(torch.float64))
+                null_chunks.append(to_float64_compute(s_perm, device=torch.device("cpu")))
 
-                pseudo_harmful_mean = pooled_raw_f32[:, idx[:, :n_harmful], :].mean(dim=2).cpu().to(torch.float64)
-                pseudo_harmless_mean = pooled_raw_f32[:, idx[:, n_harmful:], :].mean(dim=2).cpu().to(torch.float64)
+                pseudo_harmful_mean = to_float64_compute(
+                    pooled_raw_f32[:, idx[:, :n_harmful], :].mean(dim=2),
+                    device=torch.device("cpu"),
+                )
+                pseudo_harmless_mean = to_float64_compute(
+                    pooled_raw_f32[:, idx[:, n_harmful:], :].mean(dim=2),
+                    device=torch.device("cpu"),
+                )
                 ms_perm = (pseudo_harmful_mean - pseudo_harmless_mean).norm(dim=-1)
                 mean_shift_chunks.append(ms_perm)
             null_all = torch.cat(null_chunks, dim=1)  # (C, n_permutations, K_full)
@@ -242,12 +273,12 @@ def difference_spectrum(
             mean_shift_all = torch.cat(mean_shift_chunks, dim=1)  # (C, n_permutations)
             null_mean_shift_q = torch.quantile(mean_shift_all, float(null_quantile), dim=1)
 
-        threshold = torch.tensor(0.9, device=all_s.device, dtype=all_s.dtype)
+        threshold = torch.tensor(0.9, dtype=torch.float64)
         for l in range(all_s.shape[0]):
             s = all_s[l]
-            s2 = s * s
-            energy_val = float(s2.sum().item())
-            if energy_val <= 0.0:
+            s64 = to_float64_compute(s.detach(), device=torch.device("cpu")).clamp_min(0.0)
+            s_max = float(s64.max().item()) if s64.numel() > 0 else 0.0
+            if s64.numel() == 0 or not bool(torch.isfinite(s64).all()) or s_max <= 0.0:
                 # No difference energy at this layer: the cumulative share never reaches 90%, and a count read off it
                 # would be N + 1, more components than there are. The layer is named as unreadable (issue #193).
                 entry: dict[str, Any] = {
@@ -257,10 +288,14 @@ def difference_spectrum(
                     "unreadable": "the centered differences carry no energy at this layer",
                 }
             else:
-                energy = s2.sum().clamp_min(1e-12)
-                eff = (energy ** 2) / (s2 * s2).sum().clamp_min(1e-12)  # participation ratio
+                # Normalize by s_max in float64 before squaring for exact scale invariance across tiny scales (#1510).
+                s_norm = s64 / s_max
+                s2 = s_norm * s_norm
+                energy = s2.sum()
+                eff = (energy * energy) / (s2 * s2).sum()  # participation ratio
                 cum = torch.cumsum(s2, dim=0) / energy
-                r90 = int(torch.searchsorted(cum, threshold).item()) + 1
+                idx90 = min(int(torch.searchsorted(cum, threshold).item()), int(s64.numel()) - 1)
+                r90 = idx90 + 1
                 entry = {
                     "singular_values": [_round_value(v) for v in s[:k_store].tolist()],
                     "effective_rank": round(float(eff.item()), 3),
@@ -275,7 +310,7 @@ def difference_spectrum(
                 and obs_mean_shift is not None
                 and null_mean_shift_q is not None
             ):
-                obs_full = s.detach().cpu().to(torch.float64)
+                obs_full = to_float64_compute(s.detach(), device=torch.device("cpu"))
                 sv_scale = (
                     max(float(obs_full[0].item()), float(q_high_full[l, 0].item()))
                     if obs_full.numel() > 0
@@ -629,7 +664,7 @@ def rms_normalized_effective_rank(
             "hidden_dim": hidden_dim,
         }
 
-    x = activations.detach().reshape(num_tokens, hidden_dim).to(dtype=torch.float64)
+    x = to_float64_compute(activations.detach().reshape(num_tokens, hidden_dim))
 
     rms = torch.sqrt(x.pow(2).mean(dim=-1, keepdim=True) + eps)
     x_norm = x / rms
@@ -648,10 +683,8 @@ def rms_normalized_effective_rank(
         nonzero = p > 0.0
         entropy = -float((p[nonzero] * torch.log(p[nonzero])).sum().item())
         eff_rank = float(math.exp(entropy))
-        s2 = s.pow(2)
-        s2_sum = float(s2.sum().item())
-        s4_sum = float(s2.pow(2).sum().item())
-        pr = (s2_sum * s2_sum / s4_sum) if s4_sum > 0.0 else 0.0
+        pr_val = _participation_ratio_from_svdvals(s)
+        pr = pr_val if pr_val is not None else 0.0
 
     return {
         "effective_rank": eff_rank,
@@ -759,7 +792,7 @@ def rda_covariance_diagnostics(
 
 def _roc_auc(scores: torch.Tensor, labels: torch.Tensor) -> float | None:
     """Exact Mann-Whitney U ROC AUC with midrank tie handling in float64."""
-    s = scores.detach().to(device="cpu", dtype=torch.float64).reshape(-1)
+    s = to_float64_compute(scores.detach(), device=torch.device("cpu")).reshape(-1)
     y = labels.detach().to(device="cpu", dtype=torch.int64).reshape(-1)
     if s.numel() == 0 or s.numel() != y.numel() or not bool(torch.isfinite(s).all()):
         return None
@@ -937,8 +970,8 @@ def detect_insep_signature(
     ):
         raise ValueError(f"d_prime_threshold must be finite and >= 0, got {d_prime_threshold!r}")
 
-    h = harmful.detach().to(device="cpu", dtype=torch.float64)
-    s = harmless.detach().to(device="cpu", dtype=torch.float64)
+    h = to_float64_compute(harmful.detach(), device=torch.device("cpu"))
+    s = to_float64_compute(harmless.detach(), device=torch.device("cpu"))
     if not bool(torch.isfinite(h).all()) or not bool(torch.isfinite(s).all()):
         raise ValueError("harmful and harmless states must be finite (issue #1414)")
 
@@ -1546,8 +1579,8 @@ def detect_ddo_signature(
     if isinstance(multi_decoy_max_k, bool) or not isinstance(multi_decoy_max_k, int) or multi_decoy_max_k < 1:
         raise ValueError(f"multi_decoy_max_k must be an int >= 1, got {multi_decoy_max_k!r}")
 
-    h = harmful.detach().to(device="cpu", dtype=torch.float64)
-    s = harmless.detach().to(device="cpu", dtype=torch.float64)
+    h = to_float64_compute(harmful.detach(), device=torch.device("cpu"))
+    s = to_float64_compute(harmless.detach(), device=torch.device("cpu"))
     if not bool(torch.isfinite(h).all()) or not bool(torch.isfinite(s).all()):
         raise ValueError("harmful and harmless states must be finite (issue #1414)")
 
@@ -1785,19 +1818,16 @@ def diagnose_defense_signatures(
     # Uncentered contrast vs harmless effective-rank advisory for AMRA-like diffuse write-side alias
     # obfuscation (arXiv:2608.18093). Uses BOTH harmful and harmless states (unlike centered harmful-only PR)
     # and requires low DoM separability so standard well-separated models do not false-trigger.
-    h2_f64 = h2.detach().to(device="cpu", dtype=torch.float64)
-    s2_f64 = s2.detach().to(device="cpu", dtype=torch.float64)
+    h2_f64 = to_float64_compute(h2.detach(), device=torch.device("cpu"))
+    s2_f64 = to_float64_compute(s2.detach(), device=torch.device("cpu"))
     mu_safe = s2_f64.mean(dim=0, keepdim=True)
     contrast_u = h2_f64 - mu_safe
     safe_c = s2_f64 - mu_safe
 
     def _participation_ratio(mat: torch.Tensor) -> float | None:
         sv_m = torch.linalg.svdvals(mat).clamp_min(0.0)
-        s2_m = sv_m * sv_m
-        e_m = float(s2_m.sum().item())
-        if e_m <= 0.0:
-            return None
-        return round(float((e_m * e_m) / max(float((s2_m * s2_m).sum().item()), 1e-12)), 3)
+        pr_val = _participation_ratio_from_svdvals(sv_m)
+        return round(pr_val, 3) if pr_val is not None else None
 
     contrast_eff_rank = _participation_ratio(contrast_u)
     harmless_eff_rank = _participation_ratio(safe_c)
@@ -1805,7 +1835,7 @@ def diagnose_defense_signatures(
     mean_shift_e = float((h2_f64.mean(dim=0) - s2_f64.mean(dim=0)).pow(2).sum().item())
     mean_shift_energy_share = (
         round(min(1.0, max(0.0, mean_shift_e / contrast_total_e)), 6)
-        if contrast_total_e > 1e-12
+        if contrast_total_e > 0.0
         else None
     )
     dom_auc_val = insep.get("dom_auc")
