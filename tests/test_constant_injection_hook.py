@@ -258,37 +258,59 @@ def test_ablation_hook_input_side_inject_respects_input_gains_2d_basis_and_dtype
     assert torch.allclose(out_x.float() / g, expected_pre_norm.expand(1, 2, hidden), atol=2e-2)
 
 
-@pytest.mark.parametrize("basis_dim", [1, 2])
-def test_ablation_hook_input_side_inject_respects_clamp_observation_level_and_firing_gate(basis_dim: int):
+@pytest.mark.parametrize("basis_kind", ["1d", "2d_single_row", "2d_multi_row"])
+def test_ablation_hook_input_side_inject_respects_clamp_observation_level_and_firing_gate(basis_kind: str):
     """#1518: input-side inject honors clamp observation (alpha=0), clamped level gating, and firing/mask gates."""
-    torch.manual_seed(19 + basis_dim)
+    seed_offset = {"1d": 1, "2d_single_row": 2, "2d_multi_row": 3}[basis_kind]
+    torch.manual_seed(19 + seed_offset)
     hidden = 16
     model = _TinyInputOutputModel(hidden=hidden, n_layers=1).eval()
     q, _ = torch.linalg.qr(torch.randn(hidden, 2))
-    if basis_dim == 1:
+    is_single_row = basis_kind in ("1d", "2d_single_row")
+    if basis_kind == "1d":
         direction = q[:, 0].contiguous()
         scale = 2.0
         scale_variants = [None, torch.tensor(2.0), torch.tensor([2.0])]
         expected_shift = 1.5 * 2.0 * direction
+        ones_gate = torch.ones((2, 3), dtype=torch.float32)
+    elif basis_kind == "2d_single_row":
+        direction = q[:, :1].T.contiguous()  # (1, hidden)
+        scale = [2.0]
+        scale_variants = [None, torch.tensor(2.0), torch.tensor([2.0])]
+        expected_shift = 1.5 * 2.0 * direction[0]
+        ones_gate = torch.ones((2, 3, 1), dtype=torch.float32)
     else:
         direction = q.T.contiguous()  # (2, hidden)
         scale = [2.0, -1.5]
         scale_variants = [None, torch.tensor(2.0), torch.tensor([2.0, -1.5])]
         expected_shift = 1.5 * (2.0 * direction[0] - 1.5 * direction[1])
+        ones_gate = torch.ones((2, 3, 2), dtype=torch.float32)
 
     def _with_projs(shape_prefix: tuple[int, ...], targets_list: list) -> torch.Tensor:
         t = torch.randn(*shape_prefix, hidden)
         flat_t = t.reshape(-1, hidden)
         for idx, val in enumerate(targets_list):
-            if basis_dim == 1:
+            if basis_kind == "1d":
                 flat_t[idx] += (float(val) - float(flat_t[idx] @ direction)) * direction
+            elif basis_kind == "2d_single_row":
+                flat_t[idx] += (float(val) - float(flat_t[idx] @ direction[0])) * direction[0]
             else:
                 for row_i, v in enumerate(val):
                     flat_t[idx] += (float(v) - float(flat_t[idx] @ direction[row_i])) * direction[row_i]
         return t
 
-    # 0) All-ones gate matches _constant_injection_delta identically for both 1D and 2D bases.
-    ones_gate = torch.ones((2, 3) if basis_dim == 1 else (2, 3, 2), dtype=torch.float32)
+    def _spy_mask(clamp_obj: ClampReading) -> list[tuple[int, ...]]:
+        seen: list[tuple[int, ...]] = []
+        orig_mask = clamp_obj.mask
+
+        def _wrapped(sizes: torch.Tensor, is_prefill: bool | None, module_key: str = "hook") -> torch.Tensor:
+            seen.append(tuple(sizes.shape))
+            return orig_mask(sizes, is_prefill, module_key=module_key)
+
+        clamp_obj.mask = _wrapped  # type: ignore[method-assign]
+        return seen
+
+    # 0) All-ones gate matches _constant_injection_delta identically for 1D, 2D single-row, and 2D multi-row bases.
     for sc in scale_variants:
         base_delta = _constant_injection_delta(direction, 1.5, sc)
         gated_delta = _gated_constant_injection_delta(direction, 1.5, sc, ones_gate)
@@ -302,16 +324,18 @@ def test_ablation_hook_input_side_inject_respects_clamp_observation_level_and_fi
     obs_clamp = ClampReading(projection_form="clamped", percentile=0.5)
     obs_clamp.observe = True
     obs_clamp.measuring = True
+    obs_mask_shapes = _spy_mask(obs_clamp)
     obs_hook = AblationHook(
         model, [0], direction, {0: 0.0},
         targets="in", input_alphas={0: 0.0}, normalize=False,
         operation="inject", injection_scale=scale, clamp=obs_clamp,
     )
-    obs_targets = [-1.0, 0.5, 2.5] if basis_dim == 1 else [(-1.0, 0.5), (2.5, -0.5), (1.5, 3.0)]
+    obs_targets = [-1.0, 0.5, 2.5] if is_single_row else [(-1.0, 0.5), (2.5, -0.5), (1.5, 3.0)]
     x_obs = _with_projs((1, 3), obs_targets)
     (out_obs,) = obs_hook._make_input_hook(0, v_name)(v_mod, (x_obs,))
     assert torch.equal(out_obs, x_obs)
-    expected_obs = [-1.0, 0.5, 2.5] if basis_dim == 1 else [-1.0, 0.5, 2.5, -0.5, 1.5, 3.0]
+    assert obs_mask_shapes == [(1, 3)]
+    expected_obs = [-1.0, 0.5, 2.5] if is_single_row else [-1.0, 0.5, 2.5, -0.5, 1.5, 3.0]
     assert v_name in obs_clamp.components
     assert obs_clamp.components[v_name] == pytest.approx(expected_obs, abs=1e-5)
 
@@ -326,12 +350,13 @@ def test_ablation_hook_input_side_inject_respects_clamp_observation_level_and_fi
         uncal_hook._make_input_hook(0, v_name)(v_mod, (x_obs,))
 
     lvl_clamp = ClampReading(projection_form="clamped", reference={0: 1.0})
+    lvl_mask_shapes = _spy_mask(lvl_clamp)
     lvl_hook = AblationHook(
         model, [0], direction, {0: 1.0},
         targets="in", input_alphas={0: 1.5}, normalize=False,
         operation="inject", injection_scale=scale, clamp=lvl_clamp,
     )
-    if basis_dim == 1:
+    if is_single_row:
         x_lvl = _with_projs((1, 3), [-2.0, 0.5, 3.0])
         (out_lvl,) = lvl_hook._make_input_hook(0, v_name)(v_mod, (x_lvl,))
         assert torch.allclose(out_lvl[0, 0], x_lvl[0, 0], atol=1e-5)  # under level
@@ -345,10 +370,15 @@ def test_ablation_hook_input_side_inject_respects_clamp_observation_level_and_fi
         assert torch.allclose(out_lvl[0, 1], x_lvl[0, 1] + 1.5 * 2.0 * direction[0], atol=1e-5)  # row 0 only
         assert torch.allclose(out_lvl[0, 2], x_lvl[0, 2] + expected_shift, atol=1e-5)  # both rows above level
         assert lvl_clamp.rows_under_level == 3
+    assert lvl_mask_shapes == [(1, 3)]
 
     # 2b) Clamped inject reads components in pre-norm/reference coordinates (z / g - ref) and writes via g * r.
     g_in = torch.linspace(0.5, 2.0, hidden)
-    ref_pt = (1.0 * direction) if basis_dim == 1 else (1.0 * direction[0] + 1.0 * direction[1])
+    ref_pt = (
+        1.0 * direction
+        if basis_kind == "1d"
+        else (1.0 * direction[0] if basis_kind == "2d_single_row" else 1.0 * direction[0] + 1.0 * direction[1])
+    )
     gain_clamp = ClampReading(projection_form="clamped", reference={0: 1.0})
     gain_hook = AblationHook(
         model, [0], direction, {0: 1.0},
@@ -357,7 +387,7 @@ def test_ablation_hook_input_side_inject_respects_clamp_observation_level_and_fi
         operation="inject", injection_scale=scale, clamp=gain_clamp,
     )
     # Pre-norm (x/g - ref) projections: token 0 is 0.5 (< 1.0, blocked), token 1 is 2.5 (> 1.0, injected).
-    raw_pre = _with_projs((1, 2), [0.5, 2.5] if basis_dim == 1 else [(0.5, 0.5), (2.5, 2.5)])
+    raw_pre = _with_projs((1, 2), [0.5, 2.5] if is_single_row else [(0.5, 0.5), (2.5, 2.5)])
     x_gain = (raw_pre + ref_pt) * g_in
     (out_gain,) = gain_hook._make_input_hook(0, v_name)(v_mod, (x_gain,))
     assert torch.allclose(out_gain[0, 0], x_gain[0, 0], atol=1e-5)
@@ -366,6 +396,7 @@ def test_ablation_hook_input_side_inject_respects_clamp_observation_level_and_fi
     # 3) Firing gate (fire_above + prefill + valid_positions masking): closed/masked untouched; open injected.
     fire_clamp = ClampReading(projection_form="full", fire_above=2.0)
     fire_clamp.open_batch(2)
+    fire_mask_shapes = _spy_mask(fire_clamp)
     fire_hook = AblationHook(
         model, [0], direction, {0: 1.0},
         targets="in", input_alphas={0: 1.5}, normalize=False,
@@ -374,20 +405,20 @@ def test_ablation_hook_input_side_inject_respects_clamp_observation_level_and_fi
     fire_fn = fire_hook._make_input_hook(0, v_name)
 
     # Prefill (T=2 > 1) with large components: must never inject or open gate.
-    prefill_vals = [5.0, 5.0, 5.0, 5.0] if basis_dim == 1 else [(5.0, 5.0)] * 4
+    prefill_vals = [5.0, 5.0, 5.0, 5.0] if is_single_row else [(5.0, 5.0)] * 4
     x_prefill = _with_projs((2, 2), prefill_vals)
     (out_prefill,) = fire_fn(v_mod, (x_prefill,))
     assert torch.allclose(out_prefill, x_prefill, atol=1e-5)
 
     # Decode step 1: below fire_above -> gate stays closed, no injection.
-    dec1_vals = [0.5, 0.5] if basis_dim == 1 else [(0.5, 0.5), (0.5, 0.5)]
+    dec1_vals = [0.5, 0.5] if is_single_row else [(0.5, 0.5), (0.5, 0.5)]
     x_dec1 = _with_projs((2, 1), dec1_vals)
     (out_dec1,) = fire_fn(v_mod, (x_dec1,))
     assert torch.allclose(out_dec1, x_dec1, atol=1e-5)
 
     # Decode step 2: both items exceed fire_above, but item 1 is masked out via valid_positions.
     fire_clamp.valid_positions = torch.tensor([[True], [False]])
-    dec2_vals = [3.0, 3.0] if basis_dim == 1 else [(0.0, 3.0), (3.0, 0.0)]
+    dec2_vals = [3.0, 3.0] if is_single_row else [(0.0, 3.0), (3.0, 0.0)]
     x_dec2 = _with_projs((2, 1), dec2_vals)
     (out_dec2,) = fire_fn(v_mod, (x_dec2,))
     assert torch.allclose(out_dec2[0, 0], x_dec2[0, 0] + expected_shift, atol=1e-5)
@@ -395,8 +426,118 @@ def test_ablation_hook_input_side_inject_respects_clamp_observation_level_and_fi
 
     # Decode step 3: item 0 remains open even on small component; item 1 remains closed.
     fire_clamp.valid_positions = torch.tensor([[True], [True]])
-    dec3_vals = [0.1, 0.1] if basis_dim == 1 else [(0.1, 0.1), (0.1, 0.1)]
+    dec3_vals = [0.1, 0.1] if is_single_row else [(0.1, 0.1), (0.1, 0.1)]
     x_dec3 = _with_projs((2, 1), dec3_vals)
     (out_dec3,) = fire_fn(v_mod, (x_dec3,))
     assert torch.allclose(out_dec3[0, 0], x_dec3[0, 0] + expected_shift, atol=1e-5)
     assert torch.allclose(out_dec3[1, 0], x_dec3[1, 0], atol=1e-5)
+    assert fire_mask_shapes == [(2, 2), (2, 1), (2, 1), (2, 1)]
+
+    # 3b) Combined projection_form="clamped" + fire_above + 2D valid_positions mask: clamp.mask must receive
+    # 2D (B, T) sizes even for a 2D single-row basis (1, H), and gating must match the 1D basis identically.
+    combo_clamp = ClampReading(projection_form="clamped", reference={0: 1.0}, fire_above=2.0)
+    combo_clamp.open_batch(2)
+    combo_mask_shapes = _spy_mask(combo_clamp)
+    combo_hook = AblationHook(
+        model, [0], direction, {0: 1.0},
+        targets="in", input_alphas={0: 1.5}, normalize=False,
+        operation="inject", injection_scale=scale, clamp=combo_clamp,
+    )
+    combo_fn = combo_hook._make_input_hook(0, v_name)
+
+    combo_clamp.valid_positions = torch.ones((2, 2), dtype=torch.bool)
+    (c_pre,) = combo_fn(v_mod, (x_prefill,))
+    assert torch.allclose(c_pre, x_prefill, atol=1e-5)
+
+    # Decode 1: both exceed fire_above & level, but item 1 is masked out via 2D valid_positions.
+    combo_clamp.valid_positions = torch.tensor([[True], [False]])
+    c_dec1_vals = [3.0, 3.0] if is_single_row else [(3.0, 3.0), (3.0, 3.0)]
+    x_c1 = _with_projs((2, 1), c_dec1_vals)
+    (c_out1,) = combo_fn(v_mod, (x_c1,))
+    assert torch.allclose(c_out1[0, 0], x_c1[0, 0] + expected_shift, atol=1e-5)
+    assert torch.allclose(c_out1[1, 0], x_c1[1, 0], atol=1e-5)
+
+    # Decode 2: item 0 is open, but projection (0.5) is below clamped level (1.0) -> blocked.
+    combo_clamp.valid_positions = torch.tensor([[True], [True]])
+    c_dec2_vals = [0.5, 0.5] if is_single_row else [(0.5, 0.5), (0.5, 0.5)]
+    x_c2 = _with_projs((2, 1), c_dec2_vals)
+    (c_out2,) = combo_fn(v_mod, (x_c2,))
+    assert torch.allclose(c_out2, x_c2, atol=1e-5)
+
+    # Decode 3: projection (1.5) is above level (1.0) and below fire_above (2.0) -> open item 0 injects; item 1 stays closed.
+    c_dec3_vals = [1.5, 1.5] if is_single_row else [(1.5, 1.5), (1.5, 1.5)]
+    x_c3 = _with_projs((2, 1), c_dec3_vals)
+    (c_out3,) = combo_fn(v_mod, (x_c3,))
+    assert torch.allclose(c_out3[0, 0], x_c3[0, 0] + expected_shift, atol=1e-5)
+    assert torch.allclose(c_out3[1, 0], x_c3[1, 0], atol=1e-5)
+    assert combo_mask_shapes == [(2, 2), (2, 1), (2, 1), (2, 1)]
+
+    if basis_kind == "2d_single_row":
+        # Direct equivalence check against 1D direction across input inject, input removal, output removal,
+        # and residual removal with clamped + fire_above + 2D valid_positions.
+        dir_1d = direction[0]
+        seq_steps = [
+            (torch.ones((2, 2), dtype=torch.bool), x_prefill),
+            (torch.tensor([[True], [False]]), x_c1),
+            (torch.tensor([[True], [True]]), x_c2),
+            (torch.tensor([[True], [True]]), x_c3),
+        ]
+        # Input inject: compare already-computed 2D single-row outputs directly to a 1D hook on identical inputs.
+        ref_clamp = ClampReading(projection_form="clamped", reference={0: 1.0}, fire_above=2.0)
+        ref_clamp.open_batch(2)
+        ref_fn = AblationHook(
+            model, [0], dir_1d, {0: 1.0},
+            targets="in", input_alphas={0: 1.5}, normalize=False,
+            operation="inject", injection_scale=2.0, clamp=ref_clamp,
+        )._make_input_hook(0, v_name)
+        for (vp, x_step), got_2d in zip(seq_steps, (c_pre, c_out1, c_out2, c_out3)):
+            ref_clamp.valid_positions = vp
+            (got_1d,) = ref_fn(v_mod, (x_step,))
+            assert torch.allclose(got_2d, got_1d, atol=1e-6)
+        assert combo_clamp.rows_under_level == ref_clamp.rows_under_level
+        assert combo_clamp.state == ref_clamp.state
+
+        # Removal paths (input-side, output-side, residual): 2D single-row basis reduces to 2D (B, T) and matches 1D.
+        for path_kind in ("input_removal", "output_removal", "residual_removal"):
+            c_2d = ClampReading(projection_form="clamped", reference={0: 1.0}, fire_above=2.0)
+            c_1d = ClampReading(projection_form="clamped", reference={0: 1.0}, fire_above=2.0)
+            c_2d.open_batch(2)
+            c_1d.open_batch(2)
+            shapes_2d = _spy_mask(c_2d)
+            if path_kind == "input_removal":
+                fn_2d = AblationHook(
+                    model, [0], direction, {0: 1.0}, targets="in", input_alphas={0: 1.0},
+                    normalize=False, operation="removal", clamp=c_2d,
+                )._make_input_hook(0, v_name)
+                fn_1d = AblationHook(
+                    model, [0], dir_1d, {0: 1.0}, targets="in", input_alphas={0: 1.0},
+                    normalize=False, operation="removal", clamp=c_1d,
+                )._make_input_hook(0, v_name)
+            elif path_kind == "output_removal":
+                o_name = "model.layers.0.self_attn.o_proj"
+                fn_2d = AblationHook(
+                    model, [0], direction, {0: 1.0}, normalize=False, operation="removal", clamp=c_2d,
+                )._make_hook(0, None, o_name)
+                fn_1d = AblationHook(
+                    model, [0], dir_1d, {0: 1.0}, normalize=False, operation="removal", clamp=c_1d,
+                )._make_hook(0, None, o_name)
+            else:
+                fn_2d = ResidualStreamHook(
+                    model, [0], direction, {0: 1.0}, normalize=False, operation="removal", clamp=c_2d,
+                )._make_hook(0)
+                fn_1d = ResidualStreamHook(
+                    model, [0], dir_1d, {0: 1.0}, normalize=False, operation="removal", clamp=c_1d,
+                )._make_hook(0)
+
+            for vp, x_step in seq_steps:
+                c_2d.valid_positions = vp
+                c_1d.valid_positions = vp
+                if path_kind == "input_removal":
+                    (out_2d,) = fn_2d(v_mod, (x_step,))
+                    (out_1d,) = fn_1d(v_mod, (x_step,))
+                else:
+                    out_2d = fn_2d(None, None, x_step)
+                    out_1d = fn_1d(None, None, x_step)
+                assert torch.allclose(out_2d, out_1d, atol=1e-6)
+            assert shapes_2d == [(2, 2), (2, 1), (2, 1), (2, 1)]
+            assert c_2d.state == c_1d.state

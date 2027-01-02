@@ -142,19 +142,28 @@ def _validate_reference_point(reference_point: torch.Tensor | None, direction: t
     return reference_point
 
 
-def component_rows(t: torch.Tensor, basis_rows: int = 1, has_batch: bool = True) -> torch.Tensor:
+def component_rows(
+    t: torch.Tensor,
+    basis_rows: int = 1,
+    has_batch: bool = True,
+    *,
+    has_basis_axis: bool = False,
+) -> torch.Tensor:
     """The component read as one row per position, so the decision is read per item (issue #152).
 
     `basis_rows` is the number of rows the direction holds, which the hook knows and the shape alone does not: a
     multi-row basis answers one number per item at a decode step, and reading that axis as positions would count
-    one token as several (issue #152, review round 2). `has_batch` is the axis the input came in on: the rows are
+    one token as several (issue #152, review round 2). `has_basis_axis` marks a trailing basis axis even when
+    `basis_rows == 1` (e.g. a 2D single-row basis of shape `(1, H)`), so that singleton axis is reduced before
+    `clamp.mask` reads 2D `(B, T)` sizes (issue #1518). `has_batch` is the axis the input came in on: the rows are
     the items when the forward put a batch axis, and positions when it put none.
     """
     if t.dim() == 0:
         return t.reshape(1, 1)
     # The size that decides is the largest of the basis rows, so a run that reads three rows counts one decision,
-    # not three (issue #152).
-    decided = t.max(dim=-1).values if basis_rows > 1 and t.dim() >= 2 else (t.max() if basis_rows > 1 else t)
+    # not three (issue #152), and a singleton 2D basis axis `(..., 1)` is also reduced (issue #1518).
+    reduce_basis = has_basis_axis or basis_rows > 1
+    decided = t.max(dim=-1).values if reduce_basis and t.dim() >= 2 else (t.max() if reduce_basis else t)
     if decided.dim() == 0:
         return decided.reshape(1, 1)
     if decided.dim() == 1:
@@ -494,7 +503,8 @@ class AblationHook:
                 component = (read_on @ r_local.T) if r_local.dim() == 2 else (read_on @ r_local)
                 sizes = component_rows(component.abs(),
                                        basis_rows=int(r_local.shape[0]) if r_local.dim() == 2 else 1,
-                                       has_batch=x.dim() >= 2)
+                                       has_batch=x.dim() >= 2,
+                                       has_basis_axis=(r_local.dim() == 2))
                 key = self._module_key(module_name, layer)
                 self.clamp.observe_components(int(layer), component, module_key=key)
                 taken = self.clamp.take(int(layer), component, module_key=key)
@@ -541,7 +551,8 @@ class AblationHook:
                     component = (read_on @ r_local.T) if r_local.dim() == 2 else (read_on @ r_local)
                     sizes = component_rows(component.abs(),
                                            basis_rows=int(r_local.shape[0]) if r_local.dim() == 2 else 1,
-                                           has_batch=x.dim() >= 2)
+                                           has_batch=x.dim() >= 2,
+                                           has_basis_axis=(r_local.dim() == 2))
                     # The level is read and applied per module: each module's components sit on their own
                     # scale (issue #479).
                     key = self._module_key(module_name, layer)
@@ -704,7 +715,8 @@ class AblationHook:
                     component = (y_proj @ r_local.T) if r_local.dim() == 2 else (y_proj @ r_local)
                     sizes = component_rows(component.abs(),
                                            basis_rows=int(r_local.shape[0]) if r_local.dim() == 2 else 1,
-                                           has_batch=y_eff.dim() >= 2)
+                                           has_batch=y_eff.dim() >= 2,
+                                           has_basis_axis=(r_local.dim() == 2))
                     # The level is read and applied per module (issue #479).
                     key = self._module_key(module_name, layer)
                     self.clamp.observe_components(int(layer), component, module_key=key)
@@ -1256,7 +1268,8 @@ class ResidualStreamHook:
                     # positions (issue #152, review round 4).
                     sizes = component_rows(component.abs(),
                                            basis_rows=int(r_local.shape[0]) if r_local.dim() == 2 else 1,
-                                           has_batch=y.dim() >= 2)
+                                           has_batch=y.dim() >= 2,
+                                           has_basis_axis=(r_local.dim() == 2))
                     # A row the hook decided not to change wrote nothing, so it is named as unchanged, not as a
                     # removal of 0 the reading answered (issue #152).
                     taken = apply_change(taken, self.clamp.mask(sizes,
