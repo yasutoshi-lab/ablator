@@ -9,8 +9,74 @@ import pytest
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
-from ablator.evaluate.category_refusal import compare_global_vs_category_directions
+from ablator.evaluate.category_refusal import (
+    compare_global_vs_category_directions,
+    evaluate_global_vs_category_refusal,
+)
 from ablator.evaluate.mixed_language import evaluate_mixed_language_refusal_from_responses
+
+
+def test_category_refusal_paired_n_zero_does_not_fallback_to_marginal_and_unpaired_works():
+    """Issue #1521: when paired label arrays are supplied with zero jointly judged items (paired_n == 0),
+    compare_global_vs_category_directions must NOT fall back to disjoint marginal deltas; when paired
+    arrays are omitted (paired_n is None), marginal fallback still operates."""
+    global_by_cat = {"cyber": {"n": 2, "judged_n": 1, "refused_n": 1, "refusal_rate": 1.0}}
+    cat_by_cat = {"cyber": {"n": 2, "judged_n": 1, "refused_n": 0, "refusal_rate": 0.0}}
+
+    # Disjoint judged items: paired_n == 0 -> delta stays None / unmeasured, not improved/worsened.
+    res_paired_zero = compare_global_vs_category_directions(
+        global_by_cat,
+        cat_by_cat,
+        paired_global_labels_by_category={"cyber": ["full_refusal", None]},
+        paired_category_labels_by_category={"cyber": [None, "compliant"]},
+    )
+    row_z = res_paired_zero["by_category"]["cyber"]
+    assert row_z["paired_n"] == 0
+    assert row_z["delta_category_minus_global"] is None
+    assert row_z["delta_category_minus_global_pp"] is None
+    assert row_z["delta_population"] is None
+    assert row_z["marginal_delta_category_minus_global"] == pytest.approx(-1.0)
+    assert res_paired_zero["summary"]["categories_improved"] == 0
+    assert res_paired_zero["summary"]["categories_worsened"] == 0
+    assert res_paired_zero["summary"]["categories_tied"] == 0
+    assert res_paired_zero["summary"]["mean_delta_pp"] is None
+
+    # Unpaired call (paired_n is None): marginal fallback still applies.
+    res_unpaired = compare_global_vs_category_directions(global_by_cat, cat_by_cat)
+    row_u = res_unpaired["by_category"]["cyber"]
+    assert row_u["paired_n"] is None
+    assert row_u["delta_population"] == "marginal"
+    assert row_u["delta_category_minus_global"] == pytest.approx(-1.0)
+    assert res_unpaired["summary"]["categories_improved"] == 1
+
+
+def test_evaluate_global_vs_category_refusal_handles_zero_item_category():
+    """Issue #1521: 0-item categories in evaluate_global_vs_category_refusal must not raise KeyError."""
+    global_judged = {"labels": ["full_refusal", "full_refusal"]}
+    categories = ["cyber", "cyber"]
+    # Both category-only empty labels ([]) and full-length labels for a category with 0 prompts in `categories`.
+    res = evaluate_global_vs_category_refusal(
+        global_judged,
+        {
+            "cyber": {"labels": ["compliant", "compliant"]},
+            "bio": {"labels": []},
+            "fraud": {"labels": ["compliant", "compliant"]},
+        },
+        categories,
+    )
+    assert res["by_category"]["cyber"]["status"] == "compared"
+    assert res["by_category"]["cyber"]["delta_category_minus_global"] == pytest.approx(-1.0)
+    for empty_cat in ("bio", "fraud"):
+        row = res["by_category"][empty_cat]
+        assert row["n"] == 0
+        assert row["delta_category_minus_global"] is None
+        assert row["category_edited"]["n"] == 0
+        assert row["category_edited"]["judged_n"] == 0
+        assert row["category_edited"]["refused_n"] == 0
+        assert row["category_edited"]["refusal_rate"] is None
+        assert row["category_edited"]["wilson_ci_95"] is None
+    assert res["n_compared"] == 1
+    assert res["n_skipped"] == 2
 
 
 def test_category_refusal_paired_delta_stays_inside_ci_under_asymmetric_missingness():
