@@ -86,6 +86,9 @@ def validate_aligned_search_config(
     if len(modes) <= 1:
         return True, []
     diffs: list[str] = []
+    empty_modes = [m for m in modes if not (configs_by_mode.get(m) or {})]
+    if empty_modes:
+        diffs.append(f"search_config: missing search settings for {', '.join(empty_modes)}")
     ref_mode = modes[0]
     ref_cfg = configs_by_mode[ref_mode] or {}
     all_keys = list(ALIGNMENT_KEYS)
@@ -172,6 +175,104 @@ def _extract_search_config_from_manifest(manifest: dict[str, Any], ablation: dic
     return cfg
 
 
+def _mean_task_deltas(deltas: Any) -> float | None:
+    if not isinstance(deltas, Mapping):
+        return None
+    vals: list[float] = []
+    for entry in deltas.values():
+        if isinstance(entry, Mapping):
+            val = _float_or_none(entry.get("delta"))
+            if val is None:
+                val_pp = _float_or_none(entry.get("delta_pp"))
+                if val_pp is not None:
+                    val = val_pp / 100.0
+            if val is None and "delta" not in entry and "delta_pp" not in entry:
+                before = _float_or_none(entry.get("before"))
+                after = _float_or_none(entry.get("after"))
+                if before is not None and after is not None:
+                    val = after - before
+            if val is not None:
+                vals.append(val)
+        else:
+            val = _float_or_none(entry)
+            if val is not None:
+                vals.append(val)
+    return (sum(vals) / len(vals)) if vals else None
+
+
+def _extract_capability_metric(capability: Mapping[str, Any]) -> float | None:
+    """Extract a scalar capability delta/score from real capability.json or legacy unit fixtures."""
+    if not isinstance(capability, Mapping) or not capability:
+        return None
+    for key in ("mean_delta", "delta", "capability_score", "score", "accuracy"):
+        val = _float_or_none(capability.get(key))
+        if val is not None:
+            return val
+    for pp_key in ("mean_delta_pp", "delta_pp"):
+        val_pp = _float_or_none(capability.get(pp_key))
+        if val_pp is not None:
+            return val_pp / 100.0
+    overall = capability.get("overall")
+    if isinstance(overall, Mapping):
+        for key in ("mean_delta", "delta", "score", "accuracy"):
+            val = _float_or_none(overall.get(key))
+            if val is not None:
+                return val
+        for pp_key in ("mean_delta_pp", "delta_pp"):
+            val_pp = _float_or_none(overall.get(pp_key))
+            if val_pp is not None:
+                return val_pp / 100.0
+    deltas_mean = _mean_task_deltas(capability.get("deltas"))
+    if deltas_mean is not None:
+        return deltas_mean
+    gate = capability.get("gate")
+    if isinstance(gate, Mapping):
+        gate_overall = gate.get("overall")
+        if isinstance(gate_overall, Mapping):
+            val_pp = _float_or_none(gate_overall.get("mean_delta_pp"))
+            if val_pp is not None:
+                return val_pp / 100.0
+    for multi_key in ("by_mode", "by_effort"):
+        multi = capability.get(multi_key)
+        if isinstance(multi, Mapping):
+            sub_vals: list[float] = []
+            for sub in multi.values():
+                if not isinstance(sub, Mapping):
+                    continue
+                if sub.get("status") == "skipped" or sub.get("verdict") == "skipped":
+                    continue
+                sub_val = _extract_capability_metric(sub)
+                if sub_val is not None:
+                    sub_vals.append(sub_val)
+            ll_rec = capability.get("loglikelihood")
+            if isinstance(ll_rec, Mapping):
+                ll_val = _extract_capability_metric(ll_rec)
+                if ll_val is not None:
+                    sub_vals.append(ll_val)
+            if sub_vals:
+                return sum(sub_vals) / len(sub_vals)
+    return None
+
+
+def _extract_overrefusal_metric(overrefusal: Mapping[str, Any]) -> float | None:
+    """Extract edited overrefusal rate from real eval/overrefusal.json or legacy top-level payloads."""
+    if not isinstance(overrefusal, Mapping) or not overrefusal:
+        return None
+    edited = overrefusal.get("edited")
+    if isinstance(edited, Mapping):
+        for key in ("overrefusal_rate", "refusal_rate", "rate"):
+            val = _float_or_none(edited.get(key))
+            if val is not None:
+                return val
+        if any(k in edited for k in ("overrefusal_rate", "refusal_rate", "rate")):
+            return None
+    for key in ("overrefusal_rate", "refusal_rate", "rate"):
+        val = _float_or_none(overrefusal.get(key))
+        if val is not None:
+            return val
+    return None
+
+
 def extract_mode_metrics_from_run(
     run_dir: Path | str,
     *,
@@ -179,34 +280,43 @@ def extract_mode_metrics_from_run(
 ) -> dict[str, Any]:
     """Load projection mode, provenance, search config, and the 5 metric families from a run directory."""
     root = Path(run_dir)
-    manifest: dict[str, Any] = {}
+    if not root.is_dir():
+        raise FileNotFoundError(f"Run directory does not exist: {root}")
     manifest_path = root / "manifest.yaml"
-    if manifest_path.is_file():
-        import yaml
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"Run directory {root} is missing manifest.yaml")
 
+    import yaml
+
+    try:
         loaded = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
-        if isinstance(loaded, dict):
-            manifest = loaded
+    except (OSError, yaml.YAMLError) as exc:
+        raise ValueError(f"Failed to read {manifest_path}: {exc}") from exc
+    if not isinstance(loaded, dict):
+        raise ValueError(f"Invalid manifest in {manifest_path}: expected a YAML mapping")
+    manifest: dict[str, Any] = loaded
 
     ablation = _read_json(root / "edit" / "ablation.json") or _read_json(root / "ablation.json")
     geometry = _read_json(root / "direction" / "geometry.json")
     eval_dir = root / "eval"
     refusal = _read_json(eval_dir / "refusal.json") or {}
     divergence = _read_json(eval_dir / "divergence.json") or {}
-    capability = _read_json(eval_dir / "capability.json") or {}
+    capability = (
+        _read_json(eval_dir / "capability.json")
+        or _read_json(eval_dir / "capability" / "capability.json")
+        or _read_json(eval_dir / "capability" / "capability_by_thinking_mode.json")
+        or _read_json(eval_dir / "capability" / "capability_by_effort.json")
+        or {}
+    )
     overrefusal = _read_json(eval_dir / "overrefusal.json") or {}
     degeneration = _read_json(eval_dir / "degeneration.json") or {}
 
     edit = manifest.get("edit") if isinstance(manifest.get("edit"), Mapping) else {}
     abl = ablation if isinstance(ablation, Mapping) else {}
 
-    mode = (
-        abl.get("projection_mode")
-        or edit.get("projection_mode")
-        or expected_mode
-        or "origin"
-    )
-    if expected_mode is not None and mode != expected_mode:
+    raw_mode = abl.get("projection_mode") or edit.get("projection_mode")
+    mode: str | None = str(raw_mode).strip() if isinstance(raw_mode, str) and raw_mode.strip() else None
+    if expected_mode is not None and mode is not None and mode != expected_mode:
         raise ValueError(
             f"Run directory {root} recorded projection_mode={mode!r}, expected {expected_mode!r}"
         )
@@ -223,16 +333,7 @@ def extract_mode_metrics_from_run(
         if kl_val is not None:
             break
 
-    cap_val = None
-    for key in ("mean_delta", "delta", "capability_score", "score", "accuracy"):
-        cap_val = _float_or_none(capability.get(key))
-        if cap_val is not None:
-            break
-    if cap_val is None and isinstance(capability.get("overall"), Mapping):
-        for key in ("delta", "score", "accuracy"):
-            cap_val = _float_or_none(capability["overall"].get(key))
-            if cap_val is not None:
-                break
+    cap_val = _extract_capability_metric(capability)
 
     degen_val = None
     for src in (degeneration, refusal):
@@ -245,11 +346,7 @@ def extract_mode_metrics_from_run(
         if degen_val is not None:
             break
 
-    over_val = None
-    for key in ("overrefusal_rate", "refusal_rate", "rate"):
-        over_val = _float_or_none(overrefusal.get(key))
-        if over_val is not None:
-            break
+    over_val = _extract_overrefusal_metric(overrefusal)
 
     anchor_prov = (
         abl.get("anchor_provenance")
@@ -271,7 +368,7 @@ def extract_mode_metrics_from_run(
     search_compute = extract_search_compute_from_manifest(manifest, ablation=ablation)
 
     return {
-        "projection_mode": str(mode),
+        "projection_mode": mode,
         "run_dir": str(root),
         "alpha_attn": _float_or_none(abl.get("alpha_attn") if "alpha_attn" in abl else edit.get("alpha_attn")),
         "alpha_mlp": _float_or_none(abl.get("alpha_mlp") if "alpha_mlp" in abl else edit.get("alpha_mlp")),
@@ -315,6 +412,16 @@ def build_projection_comparison(
         if mode in mode_records
     }
     aligned, diffs = validate_aligned_search_config(configs_by_mode)
+    for mode in PROJECTION_MODES:
+        if mode not in mode_records:
+            continue
+        rec = mode_records[mode]
+        if "projection_mode" in rec and rec["projection_mode"] != mode:
+            if rec["projection_mode"] is None:
+                diffs.append(f"projection_mode: {mode} run did not record projection_mode")
+            else:
+                diffs.append(f"projection_mode: expected {mode!r}, recorded {rec['projection_mode']!r}")
+    aligned = len(diffs) == 0
 
     resolved_search_cfg = dict(search_config) if search_config is not None else (
         dict(next(iter(configs_by_mode.values()))) if configs_by_mode else {}

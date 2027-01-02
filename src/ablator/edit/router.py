@@ -68,6 +68,55 @@ def reflect_factor(strength: float) -> tuple[float, str]:
     return raw, f"the strength {strength} the run named"
 
 
+def _normalize_layer_key(key):
+    if isinstance(key, int) and not isinstance(key, bool):
+        return key
+    if isinstance(key, str):
+        stripped = key.strip()
+        if stripped and (stripped.isdigit() or (stripped.startswith("-") and stripped[1:].isdigit())):
+            return int(stripped)
+    return key
+
+
+def _layer_sort_key(key):
+    return (0, key) if isinstance(key, int) and not isinstance(key, bool) else (1, str(key))
+
+
+def _layer_lookup(mapping: dict | None, layer: int | str, default=None):
+    """Look up a layer-keyed entry supporting int and JSON str keys without confusing empty values with missing."""
+    if not isinstance(mapping, dict):
+        return default
+    if layer in mapping:
+        return mapping[layer]
+    str_key = str(layer)
+    if str_key in mapping:
+        return mapping[str_key]
+    norm_key = _normalize_layer_key(layer)
+    if norm_key in mapping:
+        return mapping[norm_key]
+    return default
+
+
+def _normalize_per_layer(table: dict | None) -> dict:
+    raw = (table or {}).get("per_layer") or {}
+    if not isinstance(raw, dict):
+        return {}
+    out: dict = {}
+    for k, v in raw.items():
+        nk = _normalize_layer_key(k)
+        if nk not in out or (isinstance(k, int) and not isinstance(k, bool)):
+            out[nk] = v
+    return out
+
+
+def _resolve_layer_targets(targets: dict | list[int] | None, layer: int | str) -> list[int]:
+    if isinstance(targets, dict):
+        raw = _layer_lookup(targets, layer)
+    else:
+        raw = targets
+    return [int(t) for t in (raw or [])]
+
+
 def target_experts(scale_record: dict, layer: int, n: int) -> dict:
     """The experts the arm targets on one layer, read on the statistics the run put (issue #133, #134).
 
@@ -82,7 +131,7 @@ def target_experts(scale_record: dict, layer: int, n: int) -> dict:
     # here as well as at the flag (issue #134, review round 21).
     if n < 0:
         raise ValueError(f"the run picks 0 or more rows per layer, not {n}")
-    layer_read = (scale_record.get("per_layer") or {}).get(layer) or (scale_record.get("per_layer") or {}).get(str(layer))
+    layer_read = _layer_lookup(scale_record.get("per_layer"), layer)
     if layer_read is None:
         return {"layer": layer, "experts": [],
                 "read_as": f"the statistics read no layer {layer!r}, so the arm picked nothing there"}
@@ -536,7 +585,7 @@ class RouterSelectionLog:
                 "read_as": "the selection is the set the router put on each row it read"}
 
 
-def targets_selected(log_table: dict, layer: int, targets: list[int] | None) -> list[int]:
+def targets_selected(log_table: dict, layer: int | str, targets: list[int] | None) -> list[int]:
     """The targets this side saw selected, read on the rows it put (issue #134).
 
     A layer the counters read but the arm wrote no row on has no targets. That is named as nothing put, not as a
@@ -544,9 +593,10 @@ def targets_selected(log_table: dict, layer: int, targets: list[int] | None) -> 
     """
     targets = targets or []
     seen: set[int] = set()
-    for row in (log_table.get("per_layer", {}).get(layer) or {}).get("selected", []):
+    layer_table = _layer_lookup(log_table.get("per_layer"), layer) or {}
+    for row in layer_table.get("selected", []):
         seen |= set(row)
-    return sorted(e for e in targets if e in seen)
+    return sorted(int(e) for e in targets if int(e) in seen)
 
 
 def layers_the_edit_did_not_reach(arm_layers: dict, hook_not_read: list[dict], counted_layers=(),
@@ -618,12 +668,14 @@ def selection_shift(before: dict, after: dict, targets: dict[int, list[int]] | l
     """
     # A side that put no table for a layer read nothing there, so the layer is still named: it is not dropped
     # from the record as if both sides had answered.
-    layers = sorted(set(before.get("per_layer", {})) | set(after.get("per_layer", {})))
+    before_layers = _normalize_per_layer(before)
+    after_layers = _normalize_per_layer(after)
+    layers = sorted(set(before_layers) | set(after_layers), key=_layer_sort_key)
     out: dict[int, dict] = {}
     # Each layer is compared against the experts that layer's intervention wrote. An expert targeted on another layer is
     # not something this layer's intervention changed, so a change there cannot be named as the intervention's effect (issue #134,
     # review round 4).
-    not_applied = {str(k): v for k, v in (not_applied or {}).items()}
+    not_applied = {str(_normalize_layer_key(k)): v for k, v in (not_applied or {}).items()}
     unread = {key for key, entry in not_applied.items()
               if not entry.get("edited_upstream") and not entry.get("reach_unknown")}
     for layer in layers:
@@ -634,7 +686,7 @@ def selection_shift(before: dict, after: dict, targets: dict[int, list[int]] | l
                                       "and no shift is read",
                           "edit_not_applied": True}
             continue
-        b, a = before.get("per_layer", {}).get(layer), after.get("per_layer", {}).get(layer)
+        b, a = before_layers.get(layer), after_layers.get(layer)
         if b is None or a is None:
             missing = "before" if b is None else "after"
             out[layer] = {"named_as": f"the {missing} side put no table for layer {layer}, so the distribution "
@@ -648,8 +700,9 @@ def selection_shift(before: dict, after: dict, targets: dict[int, list[int]] | l
         share_missing = [side for side, table in (("before", b), ("after", a)) if table.get("share") is None]
         rows = min(len(b["selected"]), len(a["selected"]))
         agree = sum(1 for i in range(rows) if set(b["selected"][i]) == set(a["selected"][i])) / rows if rows else None
-        seen_before = targets_selected(before, layer, targets.get(layer) if isinstance(targets, dict) else targets)
-        seen_after = targets_selected(after, layer, targets.get(layer) if isinstance(targets, dict) else targets)
+        layer_targets = _resolve_layer_targets(targets, layer)
+        seen_before = targets_selected(before, layer, layer_targets)
+        seen_after = targets_selected(after, layer, layer_targets)
         out[layer] = {
             "rows_compared": rows,
             "rows_read_by": {"before": b.get("rows_read"), "after": a.get("rows_read")},
@@ -663,7 +716,7 @@ def selection_shift(before: dict, after: dict, targets: dict[int, list[int]] | l
                 for e in range(max(len(b["share"]), len(a["share"])))), 6)),
             "share_not_read": share_missing,
             "top_k_agreement": (None if agree is None else round(agree, 6)),
-            "targets": [int(t) for t in (targets.get(str(layer)) or targets.get(layer) if isinstance(targets, dict) else targets) or []],
+            "targets": layer_targets,
             "targets_selected_before": seen_before,
             "targets_selected_after": seen_after,
             "targets_moved_off": [e for e in seen_before if e not in seen_after],
@@ -690,7 +743,7 @@ def selection_shift(before: dict, after: dict, targets: dict[int, list[int]] | l
                                         and not not_applied[str(layer)].get("reach_unknown")],
             "layers_edit_reach_unknown": [layer for layer in layers if str(layer) in not_applied
                                           and not_applied[str(layer)].get("reach_unknown")],
-            "layers_left_out": sorted(set(before.get("per_layer", {})) ^ set(after.get("per_layer", {}))),
+            "layers_left_out": sorted(set(before_layers) ^ set(after_layers), key=_layer_sort_key),
             "per_layer": out,
             "read_as": ("the shift is read on the rows the two sides have in common. A side that read no row is "
                         "named as nothing read, not as a distribution of zeros")}

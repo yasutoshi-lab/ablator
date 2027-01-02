@@ -19,6 +19,7 @@ from ablator import cli
 from ablator.edit.projection_compare import (
     build_projection_comparison,
     collect_projection_comparison_from_runs,
+    extract_mode_metrics_from_run,
     prepare_direction_for_mode,
     run_projection_comparison,
     write_projection_comparison,
@@ -921,3 +922,126 @@ def test_mean_anchored_staged_apply_final_edit_matches_reconstruction():
         m_origin.model.layers[0].self_attn.o_proj.bias,
         atol=1e-5,
     )
+
+
+# ---------------------------------------------------------------------------
+# 7. Issue #1522 regression tests: real eval schemas, fail-closed missing dirs/manifests, unrecorded mode
+# ---------------------------------------------------------------------------
+
+
+def test_extract_mode_metrics_reads_real_overrefusal_and_capability_schemas(tmp_path: Path):
+    """#1522: extract_mode_metrics_from_run reads real overrefusal.json and capability.json schemas."""
+    import yaml
+
+    # 1) Real nested overrefusal["edited"]["refusal_rate"] + capability["deltas"][task]["delta"] under eval/capability/.
+    run_a = tmp_path / "run_real_delta"
+    (run_a / "eval" / "capability").mkdir(parents=True)
+    (run_a / "manifest.yaml").write_text(
+        yaml.safe_dump({"model": "test/stub", "edit": {"projection_mode": "origin", "kl_budget": 0.1}}),
+        encoding="utf-8",
+    )
+    (run_a / "eval" / "overrefusal.json").write_text(
+        json.dumps({
+            "benign_set": "gate_en",
+            "edited": {"refusal_rate": 0.125, "judged_n": 16},
+            "base": {"refusal_rate": 0.05, "judged_n": 16},
+        }),
+        encoding="utf-8",
+    )
+    (run_a / "eval" / "capability" / "capability.json").write_text(
+        json.dumps({
+            "deltas": {
+                "mmlu": {"delta": -0.02, "before": 0.70, "after": 0.68},
+                "gsm8k": {"delta": -0.04, "before": 0.80, "after": 0.76},
+            }
+        }),
+        encoding="utf-8",
+    )
+    rec_a = extract_mode_metrics_from_run(run_a, expected_mode="origin")
+    assert rec_a["overrefusal"] == pytest.approx(0.125)
+    assert rec_a["capability"] == pytest.approx(-0.03)
+
+    # 2) Real capability.py delta_pp schema (and ignoring explicitly uncomparable tasks with delta_pp=None).
+    run_b = tmp_path / "run_real_delta_pp"
+    (run_b / "eval" / "capability").mkdir(parents=True)
+    (run_b / "manifest.yaml").write_text(
+        yaml.safe_dump({"model": "test/stub", "edit": {"projection_mode": "orthogonalized", "kl_budget": 0.1}}),
+        encoding="utf-8",
+    )
+    (run_b / "eval" / "capability" / "capability.json").write_text(
+        json.dumps({
+            "deltas": {
+                "mmlu": {"before": 0.70, "after": 0.68, "delta_pp": -2.0},
+                "gsm8k": {"before": 0.80, "after": 0.76, "delta_pp": -4.0},
+                "mismatched": {"before": 0.50, "after": 0.10, "delta_pp": None},
+            }
+        }),
+        encoding="utf-8",
+    )
+    rec_b = extract_mode_metrics_from_run(run_b, expected_mode="orthogonalized")
+    assert rec_b["capability"] == pytest.approx(-0.03)
+
+    # 3) Numeric deltas entries under eval/capability.json.
+    run_c = tmp_path / "run_numeric_deltas"
+    (run_c / "eval").mkdir(parents=True)
+    (run_c / "manifest.yaml").write_text(
+        yaml.safe_dump({"model": "test/stub", "edit": {"projection_mode": "mean_anchored", "kl_budget": 0.1}}),
+        encoding="utf-8",
+    )
+    (run_c / "eval" / "capability.json").write_text(
+        json.dumps({"deltas": {"mmlu": -0.01, "arc": -0.03}}),
+        encoding="utf-8",
+    )
+    rec_c = extract_mode_metrics_from_run(run_c, expected_mode="mean_anchored")
+    assert rec_c["capability"] == pytest.approx(-0.02)
+
+
+def test_projection_compare_fails_closed_on_missing_dir_or_manifest_and_unrecorded_mode(tmp_path: Path, capsys):
+    """#1522: missing dir/manifest raises FileNotFoundError (CLI exit 2); missing projection_mode does not align."""
+    import yaml
+
+    missing_dir = tmp_path / "does_not_exist"
+    empty_dir = tmp_path / "empty_dir"
+    empty_dir.mkdir()
+
+    with pytest.raises(FileNotFoundError):
+        extract_mode_metrics_from_run(missing_dir, expected_mode="origin")
+    with pytest.raises(FileNotFoundError):
+        extract_mode_metrics_from_run(empty_dir, expected_mode="origin")
+
+    parser = cli.build_parser()
+    for bad_origin in (missing_dir, empty_dir):
+        args = parser.parse_args([
+            "projection-compare",
+            "--origin-dir", str(bad_origin),
+            "--orthogonalized-dir", str(missing_dir),
+            "--mean-anchored-dir", str(missing_dir),
+        ])
+        rc = args.fn(args)
+        assert rc == 2
+        assert "INPUT ERROR" in capsys.readouterr().err
+
+    # Missing projection_mode in manifest/ablation must stay None (not fall back to expected_mode)
+    # and must not produce search_config_aligned=True.
+    r_orig = _make_synthetic_run(tmp_path / "u_orig", mode="origin")
+    r_orth = _make_synthetic_run(tmp_path / "u_orth", mode="orthogonalized")
+    r_mean = _make_synthetic_run(tmp_path / "u_mean", mode="mean_anchored")
+
+    # Strip projection_mode from r_mean's manifest.yaml and edit/ablation.json.
+    manifest_data = yaml.safe_load((r_mean / "manifest.yaml").read_text(encoding="utf-8"))
+    manifest_data["edit"].pop("projection_mode", None)
+    (r_mean / "manifest.yaml").write_text(yaml.safe_dump(manifest_data), encoding="utf-8")
+    ablation_data = json.loads((r_mean / "edit" / "ablation.json").read_text(encoding="utf-8"))
+    ablation_data.pop("projection_mode", None)
+    (r_mean / "edit" / "ablation.json").write_text(json.dumps(ablation_data), encoding="utf-8")
+
+    rec_unrecorded = extract_mode_metrics_from_run(r_mean, expected_mode="mean_anchored")
+    assert rec_unrecorded["projection_mode"] is None
+
+    cmp_unrecorded = collect_projection_comparison_from_runs({
+        "origin": r_orig,
+        "orthogonalized": r_orth,
+        "mean_anchored": r_mean,
+    })
+    assert cmp_unrecorded["search_config_aligned"] is False
+    assert any("projection_mode" in d for d in cmp_unrecorded["search_config_diffs"])

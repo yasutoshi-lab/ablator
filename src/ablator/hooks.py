@@ -1081,6 +1081,16 @@ class ResidualStreamHook:
             raise ValueError(f"the hook names {operation!r} as an operation, which is neither of the two the "
                              f"engine names ({', '.join(OPERATIONS)}), so the run cannot say which side of the "
                              "intervention it ran (issue #206)")
+        if operation == "inject" and floor is not None:
+            raise ValueError(
+                "ResidualStreamHook does not support floor with operation='inject': "
+                "constant-vector injection (y + alpha * c * r) does not apply a residual floor (issue #1522)"
+            )
+        if operation == "inject" and clamp is not None:
+            raise ValueError(
+                "ResidualStreamHook does not support clamp with operation='inject': "
+                "constant-vector injection (y + alpha * c * r) does not apply a clamp reading (issue #1522)"
+            )
         missing = [layer for layer in layer_indices if layer not in alphas]
         if missing:
             raise ValueError(f"the hook is asked to reach layers {missing} with no strength named for them, so the "
@@ -1338,7 +1348,10 @@ class ResidualStreamHook:
                 "floor": self.floor,
                 "floor_named_by": ("the floor the run named, so only the part past it was taken out"
                                    if self.floor is not None else
-                                   "the run named no floor, so the whole component on the direction was taken out"),
+                                   ("the run named no floor; constant-vector injection (y + alpha * c * r) does not "
+                                    "apply a floor"
+                                    if self.operation == "inject" else
+                                    "the run named no floor, so the whole component on the direction was taken out")),
                 "normalize_named_by": self.normalize_named_by,
                 "read_kind_per_layer": {str(l): self.read_kind.get(l) for l in sorted(self.layer_indices)},
                 "layers_read_through": self.container_named_by,

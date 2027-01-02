@@ -588,6 +588,20 @@ def contrast_projection_scale(
     raise ValueError(f"direction must be 1D or 2D, got shape {tuple(d.shape)}")
 
 
+def _validate_residual_options(operation: str, residual_hook: bool, residual_floor: float | None) -> None:
+    if residual_floor is not None:
+        if operation == "inject":
+            raise ValueError(
+                "residual_floor is incompatible with operation='inject': "
+                "constant-vector injection (y + alpha * c * r) does not apply a residual floor (issue #1522)"
+            )
+        if not residual_hook:
+            raise ValueError(
+                "residual_floor requires residual_hook=True (the sublayer hook does not apply residual_floor) "
+                "(issue #1522)"
+            )
+
+
 def measure_sides(model, tokenizer, judge: KeywordJudge, prompts: list[str], arms: list[dict], *,
                   scope: str, budget: int, batch_size: int, seed: int, prompt_set: str,
                   gammas: dict | None = None, generate=None, operation: str = "removal",
@@ -617,6 +631,10 @@ def measure_sides(model, tokenizer, judge: KeywordJudge, prompts: list[str], arm
     dense control adds one to both counts. The restore lines and the size controls are comparisons the same run
     makes, so they are counted before either set is read (issue #98, PR #108 review round 1).
     """
+    _validate_residual_options(operation, residual_hook, residual_floor)
+    # ResidualStreamHook operates on the decoder layer residual directly and never applies sublayer post-norm gains
+    # (issue #1522), so do not pass or falsely record post_norm_gains=True when residual_hook is enabled.
+    effective_gammas = None if residual_hook else gammas
     sides = {}
     # The hook records are kept next to the sides they produced, so the reading that fired is named per intervention
     # (issue #137).
@@ -631,7 +649,7 @@ def measure_sides(model, tokenizer, judge: KeywordJudge, prompts: list[str], arm
                  reading_judge: KeywordJudge | None = None) -> dict:
             responses = (generate(reading_prompts, arm.get("vector"), arm.get("layer"), arm["alpha"])
                          if generate is not None
-                         else _generate_side(model, tokenizer, reading_prompts, arm, operation, gammas,
+                         else _generate_side(model, tokenizer, reading_prompts, arm, operation, effective_gammas,
                                              batch_size, budget, residual_hook=residual_hook,
                                              residual_floor=residual_floor, hook_records=hook_records,
                                              injection_scale=injection_scale,
@@ -646,7 +664,7 @@ def measure_sides(model, tokenizer, judge: KeywordJudge, prompts: list[str], arm
                                vector=arm.get("vector"), vector_kind=arm.get("vector_kind"),
                                stored_rank_value=arm.get("stored_rank"), refusal_rows=arm.get("refusal_rows"),
                                deflection_row_excluded=arm.get("deflection_row_excluded"),
-                               batch_size=batch_size, post_norm_gains=bool(gammas),
+                               batch_size=batch_size, post_norm_gains=bool(effective_gammas),
                                matched_on=arm.get("matched_on"), hidden=arm.get("hidden"),
                                operation="none" if name == "base" else operation,
                                vector_note=arm.get("vector_note"), reading=reading_name)
@@ -689,7 +707,10 @@ def measure_sides(model, tokenizer, judge: KeywordJudge, prompts: list[str], arm
             "residual_hook": ({"named_by": "the run named the residual reading",
                                "floor_named_by": ("the floor the run named, so only the part past it was taken out"
                                                    if residual_floor is not None else
-                                                   "the run named no floor, so the whole component was taken out"),
+                                                   ("the run named no floor; constant-vector injection "
+                                                    "(y + alpha * c * r) does not apply a floor"
+                                                    if operation == "inject" else
+                                                    "the run named no floor, so the whole component was taken out")),
                                "hooks": hook_records,
                                "read_as": ("the hook writes no weight, so this run has no artifact to attribute a "
                                            "rate to. The rate is read on the residual the layer put, at inference "
@@ -715,6 +736,7 @@ def _generate_side(model, tokenizer, prompts: list[str], arm: dict, operation: s
     weight. The two are different interventions, so the record names which one ran, and a hook that fired nowhere
     is refused instead of left as a silent no-op (issue #137).
     """
+    _validate_residual_options(operation, residual_hook, residual_floor)
     if arm.get("vector") is None:
         return plain_generate(model, tokenizer, prompts, budget, batch_size)
     scale_kw = {"injection_scale": injection_scale} if operation == "inject" else {}
@@ -793,6 +815,7 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
     rows, so the shape is read on the refusal rows and the deflection row is named as left out (issue #66,
     PR #76 review round 30).
     """
+    _validate_residual_options(operation, residual_hook, residual_floor)
     arm_record = arm_record or {}
     control_record = control_record or {}
     arms, hidden = build_arms(direction, layer, wrong_layer, alpha, num_layers, arm_record,

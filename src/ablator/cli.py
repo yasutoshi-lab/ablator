@@ -12088,6 +12088,24 @@ def cmd_sufficiency(args: argparse.Namespace) -> int:
     (issue #70, #206). The run puts nothing back where nothing was taken out; that is the sufficiency reading on
     its own, and the record says so rather than calling it a recovery.
     """
+    residual_hook = bool(getattr(args, "residual_hook", False))
+    residual_floor = getattr(args, "residual_floor", None)
+    if residual_floor is not None:
+        if residual_hook:
+            print(
+                "INPUT ERROR: --residual-floor is incompatible with `ablator sufficiency --residual-hook`: "
+                "sufficiency uses constant-vector injection (operation='inject', y + alpha * c * r), "
+                "which does not apply a residual floor (issue #1522)",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                "INPUT ERROR: --residual-floor requires --residual-hook and is incompatible with "
+                "sufficiency constant-vector injection (operation='inject') (issue #1522)",
+                file=sys.stderr,
+            )
+        return 2
+
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
     data_root = Path(args.data_root)
@@ -12177,7 +12195,11 @@ def cmd_sufficiency(args: argparse.Namespace) -> int:
     run_conditions.update(own_identity)
     noise = null_repeat_record(args.noise_record, args.judge_scope, run_conditions, match_sample=False)
 
-    gammas = sufficiency.gains_for(model, [args.layer, wrong_layer]) if args.post_norm_gains else None
+    gammas = (
+        sufficiency.gains_for(model, [args.layer, wrong_layer])
+        if (args.post_norm_gains and not residual_hook)
+        else None
+    )
     record = sufficiency.measure_controls(model, tokenizer, prompts, direction, args.layer, wrong_layer,
                                           args.alpha, judge, scope=args.judge_scope, budget=budget,
                                           prompt_set=args.heldout, seed=args.seed, num_layers=num_layers,
@@ -12189,8 +12211,8 @@ def cmd_sufficiency(args: argparse.Namespace) -> int:
                                           operation="inject",
                                           # The reading the interventions ran through is named on the flags the run put
                                           # (issue #137, #387).
-                                          residual_hook=getattr(args, "residual_hook", False),
-                                          residual_floor=getattr(args, "residual_floor", None),
+                                          residual_hook=residual_hook,
+                                          residual_floor=residual_floor,
                                           **_post_norm_kwargs_from_edit_cfg(manifest.get("edit")))
     record["model"] = args.model
     record["pad_token"] = tokenizer.pad_token
