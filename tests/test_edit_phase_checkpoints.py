@@ -1204,7 +1204,13 @@ def test_checkpoint_weights_and_export_input_alphas_match_direct_edit_with_non_u
     shutil.copytree(template, run_in)
     m_in, tok = cli.load_model_and_tokenizer(str(tiny_model_and_tokenizer), None, device="cpu")
     in_store = cp_mod.EditCheckpointStore(run_in, save_weights_mode="all")
-    in_store.initialize({"model": str(tiny_model_and_tokenizer)})
+    in_store.initialize({
+        "model": str(tiny_model_and_tokenizer),
+        "resolved_revision": "local",
+        "local_base_sha256": cli._local_base_fingerprint(
+            str(tiny_model_and_tokenizer), m_in, "local", exclude_dir=run_in
+        ),
+    })
     cand_in = cp_mod.build_candidate_snapshot(
         alpha_attn=0.0,
         alpha_mlp=0.0,
@@ -2622,7 +2628,9 @@ def test_refused_save_does_not_overwrite_accepted_projection_state(
 
 def test_local_base_fingerprint_handles_scalars_offloaded_weights_map_and_meta(tmp_path):
     """Issue #1509: `_local_base_fingerprint` handles 0-D multi-byte scalars, empty/non-contiguous tensors,
-    accelerate CPU/disk offloaded `weights_map` (including `SequentialHook`), and returns `None` for data-less `meta`."""
+    accelerate CPU/disk offloaded `weights_map` (including `SequentialHook` and root/flat `full_name` lookup),
+    and fails closed with `ValueError` whenever a non-pinned base cannot be fingerprinted."""
+    from types import SimpleNamespace
     import torch.nn as nn
     from accelerate import cpu_offload, dispatch_model
 
@@ -2645,6 +2653,9 @@ def test_local_base_fingerprint_handles_scalars_offloaded_weights_map_and_meta(t
     plain = _MixedModel()
     fp_plain = cli._local_base_fingerprint("nonexistent-ref", plain, resolved_revision=None)
     assert isinstance(fp_plain, str) and len(fp_plain) == 64
+
+    # Pinned non-"local" revision returns None regardless of model state.
+    assert cli._local_base_fingerprint("nonexistent-ref", None, resolved_revision="deadbeef1234") is None
 
     # Perturbing a 0-D multi-byte scalar must change the fingerprint.
     perturbed = _MixedModel()
@@ -2687,7 +2698,167 @@ def test_local_base_fingerprint_handles_scalars_offloaded_weights_map_and_meta(t
     layer_wmap.dataset["layers.0.weight"] = layer_wmap.dataset["layers.0.weight"] + 1.0
     assert cli._local_base_fingerprint("nonexistent-ref", cpu_off_model, resolved_revision=None) != fp_plain
 
-    # Genuinely data-less meta model (no backing weights_map) returns None rather than crashing or faking a hash.
+    # Flat/root full_name weights_map layout on child and root hooks resolves cleanly too.
+    flat_meta = _MixedModel().to("meta")
+    plain_sd = {k: v.detach().clone() for k, v in plain.state_dict().items()}
+    flat_meta.layers[0]._hf_hook = SimpleNamespace(
+        weights_map={k: v for k, v in plain_sd.items() if k.startswith("layers.0.")}
+    )
+    flat_meta._hf_hook = SimpleNamespace(
+        weights_map={k: v for k, v in plain_sd.items() if not k.startswith("layers.0.")}
+    )
+    assert cli._local_base_fingerprint("nonexistent-ref", flat_meta, resolved_revision=None) == fp_plain
+
+    # Fail closed with ValueError for unresolvable meta tensors, empty local dir, missing state_dict, or empty state_dict.
     meta_only = _MixedModel().to("meta")
-    assert cli._local_base_fingerprint("nonexistent-ref", meta_only, resolved_revision=None) is None
+    with pytest.raises(ValueError, match="unresolved meta tensor"):
+        cli._local_base_fingerprint("nonexistent-ref", meta_only, resolved_revision=None)
+
+    empty_dir = tmp_path / "empty-model-dir"
+    empty_dir.mkdir()
+    with pytest.raises(ValueError, match="no hashable files"):
+        cli._local_base_fingerprint(str(empty_dir), plain, resolved_revision="local")
+
+    with pytest.raises(ValueError, match="state_dict"):
+        cli._local_base_fingerprint("nonexistent-ref", None, resolved_revision=None)
+
+    empty_sd_model = SimpleNamespace(state_dict=lambda: {"meta_note": "not-a-tensor"})
+    with pytest.raises(ValueError, match="contains no tensors"):
+        cli._local_base_fingerprint("nonexistent-ref", empty_sd_model, resolved_revision=None)
+
+
+def test_unverifiable_base_fingerprint_fails_closed_at_edit_resume_and_export(
+    tiny_model_and_tokenizer, mini_data, tmp_path, monkeypatch, capsys
+):
+    """Issue #1509 (Codex R1 P1): unverifiable base fingerprints must fail closed at edit checkpoint creation,
+    checkpoint resume validation, and `export --from-checkpoint`."""
+    import json
+    import torch.nn as nn
+    from safetensors.torch import save_file
+
+    # 1. EditCheckpointStore.validate_conditions refuses resuming unpinned checkpoints lacking local_base_sha256,
+    #    while continuing to accept pinned checkpoints and minimal unit-test dicts omitting the key completely.
+    for unpinned_rev in ("local", None, ""):
+        st_dir = tmp_path / f"val-{unpinned_rev or 'none'}"
+        store = cp_mod.EditCheckpointStore(st_dir)
+        conds = {"model": "org/unpinned", "resolved_revision": unpinned_rev, "local_base_sha256": None}
+        store.initialize(conds)
+        mismatches_same = store.validate_conditions(conds)
+        assert any("local_base_sha256" in m for m in mismatches_same)
+        mismatches_real = store.validate_conditions({**conds, "local_base_sha256": "a" * 64})
+        assert any("local_base_sha256" in m for m in mismatches_real)
+
+    pinned_store = cp_mod.EditCheckpointStore(tmp_path / "val-pinned")
+    pinned_conds = {"model": "org/pinned", "resolved_revision": "abc12345", "local_base_sha256": None}
+    pinned_store.initialize(pinned_conds)
+    assert pinned_store.validate_conditions(pinned_conds) == []
+
+    minimal_store = cp_mod.EditCheckpointStore(tmp_path / "val-minimal")
+    minimal_store.initialize({"model": "m", "kl_budget": 0.3})
+    assert minimal_store.validate_conditions({"model": "m", "kl_budget": 0.3}) == []
+
+    # 2. cmd_edit refuses (exit 2) and creates NO checkpoint when a non-pinned base has an unresolved meta tensor.
+    edit_run = tmp_path / "run-meta-edit"
+    manifest = manifest_mod.init_manifest(edit_run, model="unpinned/meta-model", config="edit", seed=0)
+    manifest_mod.write(edit_run, manifest)
+    (edit_run / "direction").mkdir(parents=True, exist_ok=True)
+    save_file({"direction": torch.ones(4)}, str(edit_run / "direction" / "direction.safetensors"))
+
+    class _MetaEditModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = nn.Parameter(torch.empty((4, 4), device="meta"))
+            self.config = type("Cfg", (), {"num_hidden_layers": 1})()
+            self.lm_head = object()
+
+    meta_model = _MetaEditModel()
+    monkeypatch.setattr(cli, "_retention_guard", lambda *a, **k: None)
+    monkeypatch.setattr(
+        cli,
+        "_pin_to_extract_base",
+        lambda *a, **k: ({"model": "unpinned/meta-model", "resolved_revision": None}, None),
+    )
+    monkeypatch.setattr(
+        cli,
+        "load_model_and_tokenizer",
+        lambda *a, **k: (meta_model, type("Tok", (), {"name_or_path": "tok"})()),
+    )
+    monkeypatch.setattr(cli, "pin_offloaded_weights", lambda *a, **k: None)
+    monkeypatch.setattr(cli, "_resolve_batch", lambda *a, **k: {"used": 2, "read_from": "test"})
+    monkeypatch.setattr(cli, "_edit_dev_harmful", lambda *a, **k: (
+        type("PS", (), {"name": "dev/harmful", "prompts": ["p1"]})(), "test",
+    ))
+    monkeypatch.setattr(cli, "_load_jsonl_prompts", lambda *a, **k: ["p1"])
+    monkeypatch.setattr(cli, "unstable_direction_reason", lambda *a, **k: None)
+    monkeypatch.setattr(cli, "load_prompt_set", lambda *a, **k: type("PS", (), {"name": "s", "prompts": ["p1"]})())
+
+    rc_edit = cli.main([
+        "edit", "--model", "unpinned/meta-model", "--run-dir", str(edit_run),
+        "--data-root", str(mini_data), "--device", "cpu", "--iterations", "1",
+    ])
+    err_edit = capsys.readouterr().err
+    assert rc_edit == 2
+    assert "REFUSED:" in err_edit and "unresolved meta tensor" in err_edit
+    assert not (edit_run / "edit_checkpoints").exists()
+
+    # 3. `export --from-checkpoint` refuses (exit 2) when a non-pinned checkpoint lacks local_base_sha256,
+    #    and also refuses cleanly (exit 2) when reloading a non-pinned model hits an unresolved meta tensor.
+    exp_run = tmp_path / "run-meta-export"
+    manifest_exp = manifest_mod.init_manifest(exp_run, model="unpinned/meta-model", config="edit", seed=0)
+    manifest_mod.write(exp_run, manifest_exp)
+    (exp_run / "direction").mkdir(parents=True, exist_ok=True)
+    save_file({"direction": torch.ones(4)}, str(exp_run / "direction" / "direction.safetensors"))
+
+    exp_store = cp_mod.EditCheckpointStore(exp_run)
+    exp_store.initialize({
+        "model": "unpinned/meta-model",
+        "resolved_revision": None,
+        "local_base_sha256": None,
+    })
+    exp_store.save_phase(
+        "3a",
+        {"rank": 1},
+        candidate=cp_mod.build_candidate_snapshot(alpha_attn=0.1, alpha_mlp=0.1, rank=1, kernel_shape={}),
+    )
+
+    monkeypatch.setattr(
+        cli,
+        "pinned_commit",
+        lambda *a, **k: ({"model": "unpinned/meta-model", "resolved_revision": None}, None),
+    )
+    load_calls = {"n": 0}
+
+    def _counting_meta_load(*a, **k):
+        load_calls["n"] += 1
+        return meta_model, type("Tok", (), {"name_or_path": "tok"})()
+
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", _counting_meta_load)
+
+    # 3a. Non-pinned checkpoint missing local_base_sha256 -> refused before loading model.
+    out_missing_fp = tmp_path / "exp-missing-fp"
+    rc_exp_missing = cli.main([
+        "export", "--model", "unpinned/meta-model", "--run-dir", str(exp_run), "--device", "cpu",
+        "--from-checkpoint", "3a", "--out", str(out_missing_fp),
+    ])
+    err_exp_missing = capsys.readouterr().err
+    assert rc_exp_missing == 2
+    assert "REFUSED:" in err_exp_missing and "local_base_sha256" in err_exp_missing
+    assert load_calls["n"] == 0
+    assert not out_missing_fp.exists()
+
+    # 3b. Non-pinned checkpoint WITH local_base_sha256, but reloaded model has unresolved meta tensor -> exit 2.
+    st_json = json.loads(exp_store.state_path.read_text(encoding="utf-8"))
+    st_json["conditions"]["local_base_sha256"] = "b" * 64
+    exp_store.state_path.write_text(json.dumps(st_json, indent=2), encoding="utf-8")
+
+    out_meta = tmp_path / "exp-meta-reload"
+    rc_exp_meta = cli.main([
+        "export", "--model", "unpinned/meta-model", "--run-dir", str(exp_run), "--device", "cpu",
+        "--from-checkpoint", "3a", "--out", str(out_meta),
+    ])
+    err_exp_meta = capsys.readouterr().err
+    assert rc_exp_meta == 2
+    assert "REFUSED:" in err_exp_meta and "unresolved meta tensor" in err_exp_meta
+    assert load_calls["n"] == 1
+    assert not out_meta.exists()
 

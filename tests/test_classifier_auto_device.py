@@ -192,6 +192,7 @@ def test_cmd_edit_warns_to_stderr_and_supports_strict_classifier_on_load_failure
     monkeypatch.setattr(cli, "load_model_and_tokenizer", lambda *a, **k: (
         type("M", (), {"lm_head": object(), "parameters": lambda self: iter([torch.zeros(1)]),
                        "named_modules": lambda self: [],
+                       "state_dict": lambda self: {"w": torch.zeros(1)},
                        "config": type("C", (), {"num_hidden_layers": 1})()})(),
         type("T", (), {"name_or_path": "tok"})(),
     ))

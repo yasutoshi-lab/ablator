@@ -654,15 +654,17 @@ def _resolve_fingerprint_tensor(model, full_name: str, tensor: torch.Tensor) -> 
         chain.append((cur, parts[-1]))
     for mod, rel in reversed(chain):
         hook = getattr(mod, "_hf_hook", None)
+        keys = (rel,) if rel == full_name else (rel, full_name)
         for wmap in _iter_hook_weights_maps(hook):
-            try:
-                resolved = wmap[rel]
-            except (KeyError, IndexError, TypeError):
-                continue
-            except Exception:  # noqa: BLE001
-                continue
-            if isinstance(resolved, torch.Tensor) and not getattr(resolved, "is_meta", False):
-                return resolved
+            for key in keys:
+                try:
+                    resolved = wmap[key]
+                except (KeyError, IndexError, TypeError):
+                    continue
+                except Exception:  # noqa: BLE001
+                    continue
+                if isinstance(resolved, torch.Tensor) and not getattr(resolved, "is_meta", False):
+                    return resolved
     return None
 
 
@@ -673,7 +675,11 @@ def _local_base_fingerprint(
     *,
     exclude_dir: Path | None = None,
 ) -> str | None:
-    """Content fingerprint for non-pinned / local base weights so checkpoint resume/export detects weight changes (#1383)."""
+    """Content fingerprint for non-pinned / local base weights so checkpoint resume/export detects weight changes (#1383).
+
+    Returns `None` only when `resolved_revision` is a pinned non-`"local"` commit hash. For non-pinned / local models,
+    raises `ValueError` (fail closed) whenever a verifiable fingerprint cannot be computed (#1509).
+    """
     if resolved_revision and resolved_revision != "local":
         return None
     import hashlib
@@ -694,7 +700,10 @@ def _local_base_fingerprint(
                 continue
             files.append(f)
         if not files:
-            return None
+            raise ValueError(
+                f"cannot compute base weight fingerprint for non-pinned model {model_ref!r}: "
+                "local model directory contains no hashable files (issue #1509)"
+            )
         for f in files:
             h.update(str(f.relative_to(model_root)).encode("utf-8"))
             h.update(b"\0")
@@ -705,21 +714,34 @@ def _local_base_fingerprint(
                         break
                     h.update(chunk)
         return h.hexdigest()
-    if model is None or not hasattr(model, "state_dict"):
-        return None
+    if model is None or not callable(getattr(model, "state_dict", None)):
+        raise ValueError(
+            f"cannot compute base weight fingerprint for non-pinned model {model_ref!r}: "
+            "model has no state_dict and path is not a local directory (issue #1509)"
+        )
+    hashed_tensors = 0
     for name, param in sorted(model.state_dict().items()):
         if not isinstance(param, torch.Tensor):
             continue
         resolved = _resolve_fingerprint_tensor(model, name, param)
         if resolved is None:
-            return None
+            raise ValueError(
+                f"cannot compute base weight fingerprint for non-pinned model {model_ref!r}: "
+                f"parameter {name!r} is an unresolved meta tensor without backing weights (issue #1509)"
+            )
         t = resolved.detach().to("cpu").contiguous()
         h.update(name.encode("utf-8"))
         h.update(b"\0")
         h.update(str(tuple(t.shape)).encode("utf-8"))
         h.update(str(t.dtype).encode("utf-8"))
         h.update(t.reshape(-1).view(torch.uint8).numpy())
+        hashed_tensors += 1
         del t, resolved
+    if hashed_tensors == 0:
+        raise ValueError(
+            f"cannot compute base weight fingerprint for non-pinned model {model_ref!r}: "
+            "model state_dict contains no tensors (issue #1509)"
+        )
     return h.hexdigest()
 
 
@@ -9511,12 +9533,25 @@ def _cmd_edit_body(
     _has_trial_srv = bool(_trial_srv_raw)
     _trial_srv_record = getattr(args, "trial_generation_server_record", None) if _has_trial_srv else None
 
+    resolved_rev = base_record.get("resolved_revision")
+    try:
+        local_base_fp = _local_base_fingerprint(
+            args.model, model, resolved_rev, exclude_dir=run_dir
+        )
+    except ValueError as exc:
+        print(f"REFUSED: {exc}", file=sys.stderr)
+        return 2
+    if (not resolved_rev or resolved_rev == "local") and local_base_fp is None:
+        print(
+            f"REFUSED: cannot compute base weight fingerprint for non-pinned model {args.model!r} (issue #1509)",
+            file=sys.stderr,
+        )
+        return 2
+
     checkpoint_conditions: dict[str, Any] = {
         "model": manifest.get("model") or args.model,
-        "resolved_revision": base_record.get("resolved_revision"),
-        "local_base_sha256": _local_base_fingerprint(
-            args.model, model, base_record.get("resolved_revision"), exclude_dir=run_dir
-        ),
+        "resolved_revision": resolved_rev,
+        "local_base_sha256": local_base_fp,
         "base_reading": str(getattr(args, "base_reading", "resident") or "resident"),
         "deterministic_audit": bool(getattr(args, "deterministic_audit", False)) or bool(is_deterministic_audit()),
         "trial_generation_server": (
@@ -23088,10 +23123,21 @@ def _export_from_edit_checkpoint(args: argparse.Namespace, run_dir: Path, manife
         )
         return 2
     exp_fp = cp_conds.get("local_base_sha256")
-    if exp_fp and Path(args.model).is_dir():
-        cur_fp = _local_base_fingerprint(
-            args.model, None, loaded.get("resolved_revision"), exclude_dir=run_dir
+    if (not exp_rev or exp_rev == "local") and (not isinstance(exp_fp, str) or not exp_fp.strip()):
+        print(
+            "REFUSED: --from-checkpoint: checkpoint for non-pinned base model has no local_base_sha256 "
+            "fingerprint (issue #1509)",
+            file=sys.stderr,
         )
+        return 2
+    if exp_fp and Path(args.model).is_dir():
+        try:
+            cur_fp = _local_base_fingerprint(
+                args.model, None, loaded.get("resolved_revision"), exclude_dir=run_dir
+            )
+        except ValueError as exc:
+            print(f"REFUSED: --from-checkpoint: {exc}", file=sys.stderr)
+            return 2
         if cur_fp != exp_fp:
             print(
                 "REFUSED: --from-checkpoint local base model weights changed since the checkpoint was recorded "
@@ -23103,9 +23149,13 @@ def _export_from_edit_checkpoint(args: argparse.Namespace, run_dir: Path, manife
     device = getattr(args, "device", None) or "cpu"
     model, tokenizer = load_model_and_tokenizer(args.model, load_revision, device=device)
     if exp_fp and not Path(args.model).is_dir():
-        cur_fp = _local_base_fingerprint(
-            args.model, model, loaded.get("resolved_revision"), exclude_dir=run_dir
-        )
+        try:
+            cur_fp = _local_base_fingerprint(
+                args.model, model, loaded.get("resolved_revision"), exclude_dir=run_dir
+            )
+        except ValueError as exc:
+            print(f"REFUSED: --from-checkpoint: {exc}", file=sys.stderr)
+            return 2
         if cur_fp != exp_fp:
             print(
                 "REFUSED: --from-checkpoint base model weights changed since the checkpoint was recorded "

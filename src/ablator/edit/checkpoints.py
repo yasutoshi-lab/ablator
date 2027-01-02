@@ -1467,7 +1467,19 @@ class EditCheckpointStore:
                             **effective_recorded,
                             **{k: TRIAL_SERVER_CONDITION_DEFAULTS[k] for k in missing_server_keys},
                         }
-        return diff_conditions(effective_recorded, current_conditions)
+        mismatches = diff_conditions(effective_recorded, current_conditions)
+        saved_rev = effective_recorded.get("resolved_revision")
+        saved_fp = effective_recorded.get("local_base_sha256")
+        if (
+            "local_base_sha256" in effective_recorded
+            and (not isinstance(saved_fp, str) or not saved_fp.strip())
+            and (not saved_rev or saved_rev == "local")
+        ):
+            mismatches.append(
+                "local_base_sha256: checkpoint for non-pinned base model has no verifiable "
+                "local_base_sha256 fingerprint (issue #1509)"
+            )
+        return mismatches
 
     def discard(self) -> None:
         if self.root.exists():
