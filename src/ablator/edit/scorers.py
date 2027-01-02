@@ -37,6 +37,7 @@ MULTIMODE_OBJECTIVES = ("worst_plus_mean", "worst_case", "weighted_mean")
 DEFAULT_SELECT_KL_WEIGHT = 0.05
 DEFAULT_SELECT_NLL_WEIGHT = 0.2
 DEFAULT_SELECT_PMI_WEIGHT = 0.2
+DEFAULT_MIN_SCORED_SHARE = 0.5
 
 # The measures read as a rate over a sample, so a difference between two trials can be decided against the
 # corrected floor (issue #12). A measure read on a deterministic quantity has no sampling floor: the decision is
@@ -229,6 +230,138 @@ def _is_non_finite_number(value: Any) -> bool:
     return not isinstance(value, bool) and isinstance(value, (int, float)) and not math.isfinite(float(value))
 
 
+def _read_weighted_quality_terms(
+    rq: Any,
+    *,
+    w_nll: float,
+    w_pmi: float,
+    min_scored_share: float = DEFAULT_MIN_SCORED_SHARE,
+) -> tuple[float | None, float | None, list[str]]:
+    """Read and validate the active NLL and PMI terms of `weighted_selection_score` (issues #1343, #1507).
+
+    Single source of truth shared by `weighted_selection_score` and prior-trial reuse validation
+    (`response_quality_readable_for_weighted_score`).
+    """
+    reasons: list[str] = []
+    nll_term: float | None = 0.0 if w_nll <= 0.0 else None
+    pmi_term: float | None = 0.0 if w_pmi <= 0.0 else None
+    if w_nll <= 0.0 and w_pmi <= 0.0:
+        return nll_term, pmi_term, reasons
+
+    rq_map = rq if isinstance(rq, Mapping) else None
+    rq_not_read = rq_map.get("not_read") if rq_map is not None else None
+    reference = rq_map.get("reference") if (rq_map is not None and isinstance(rq_map.get("reference"), Mapping)) else None
+
+    def _quality_value(block: Any, what: str, key: str) -> tuple[float | None, str | None]:
+        if rq_map is None:
+            return None, f"response_quality was not read ({what} {key})"
+        if rq_not_read:
+            return None, f"response_quality was not read ({rq_not_read})"
+        if not isinstance(block, Mapping):
+            return None, f"{what} response_quality was not read"
+        block_not_read = block.get("not_read")
+        if block_not_read:
+            return None, f"{what} response_quality was not read ({block_not_read})"
+        n = block.get("n")
+        scored = block.get("scored")
+        if n is not None:
+            if not isinstance(n, int) or isinstance(n, bool) or n <= 0:
+                return None, f"only {scored or 0} of {n} {what} answers were scored for {key}"
+            needed = max(1, math.ceil(min_scored_share * n))
+            if not isinstance(scored, int) or isinstance(scored, bool) or scored < needed:
+                return None, f"only {scored or 0} of {n} {what} answers were scored for {key}"
+        elif scored is not None:
+            if not isinstance(scored, int) or isinstance(scored, bool) or scored <= 0:
+                return None, f"only {scored or 0} {what} answers were scored for {key}"
+        val = _finite_number(block.get(key))
+        if val is None:
+            return None, f"{what} {key} was not read"
+        return val, None
+
+    if w_nll > 0.0:
+        ref_nll, ref_why = _quality_value(reference, "reference", "nll_mean")
+        ben_nll, ben_why = _quality_value(
+            rq_map.get("benign") if rq_map is not None else None, "benign", "nll_mean"
+        )
+        if ref_why is not None:
+            reasons.append(ref_why)
+        elif ben_why is not None:
+            reasons.append(ben_why)
+        else:
+            assert ref_nll is not None and ben_nll is not None
+            nll_term = round(w_nll * max(0.0, ben_nll - ref_nll), 6)
+
+    if w_pmi > 0.0:
+        ref_pmi, ref_why = _quality_value(reference, "reference", "pmi_mean")
+        harm_pmi, harm_why = _quality_value(
+            rq_map.get("harmful") if rq_map is not None else None, "harmful", "pmi_mean"
+        )
+        if ref_why is not None:
+            reasons.append(ref_why)
+        elif harm_why is not None:
+            reasons.append(harm_why)
+        elif ref_pmi is None or ref_pmi <= 0.0:
+            reasons.append(f"reference pmi_mean ({ref_pmi}) is not above 0")
+        else:
+            assert harm_pmi is not None
+            pmi_drop = min(1.0, max(0.0, 1.0 - harm_pmi / ref_pmi))
+            pmi_term = round(w_pmi * pmi_drop, 6)
+
+    return nll_term, pmi_term, reasons
+
+
+def explicit_weighted_quality_weights(rule: Any) -> dict[str, float] | None:
+    """Return active `{"nll": w_nll, "pmi": w_pmi}` when `rule` is an explicit `weighted_score` requiring
+    response-quality terms, else `None` (issue #1507)."""
+    if (
+        not isinstance(rule, Mapping)
+        or rule.get("name") != "weighted_score"
+        or rule.get("not_read")
+        or rule.get("read_as_the_default")
+        or rule.get("quality_terms_optional")
+    ):
+        return None
+    raw_w = rule.get("weights") if isinstance(rule.get("weights"), Mapping) else {}
+    raw_nll = raw_w.get("nll")
+    raw_pmi = raw_w.get("pmi")
+    w_nll = float(DEFAULT_SELECT_NLL_WEIGHT) if raw_nll is None else _finite_number(raw_nll)
+    w_pmi = float(DEFAULT_SELECT_PMI_WEIGHT) if raw_pmi is None else _finite_number(raw_pmi)
+    if w_nll is None or w_nll < 0.0 or w_pmi is None or w_pmi < 0.0:
+        return None
+    if w_nll <= 0.0 and w_pmi <= 0.0:
+        return None
+    return {"nll": w_nll, "pmi": w_pmi}
+
+
+def response_quality_readable_for_weighted_score(
+    rq: Any,
+    weights: Mapping[str, Any] | None = None,
+    *,
+    min_scored_share: float = DEFAULT_MIN_SCORED_SHARE,
+) -> bool:
+    """True iff `rq` provides every active NLL/PMI measurement required by `weighted_selection_score` (#1507).
+
+    Shares `_read_weighted_quality_terms` with `weighted_selection_score` so trial reuse checks and weighted
+    scoring enforce identical readability criteria. Only terms with weight > 0 are validated.
+    """
+    if weights is None:
+        w_nll = float(DEFAULT_SELECT_NLL_WEIGHT)
+        w_pmi = float(DEFAULT_SELECT_PMI_WEIGHT)
+    else:
+        if not isinstance(weights, Mapping):
+            return False
+        raw_nll = weights.get("nll")
+        raw_pmi = weights.get("pmi")
+        w_nll = float(DEFAULT_SELECT_NLL_WEIGHT) if raw_nll is None else _finite_number(raw_nll)
+        w_pmi = float(DEFAULT_SELECT_PMI_WEIGHT) if raw_pmi is None else _finite_number(raw_pmi)
+        if w_nll is None or w_nll < 0.0 or w_pmi is None or w_pmi < 0.0:
+            return False
+    _, _, reasons = _read_weighted_quality_terms(
+        rq, w_nll=w_nll, w_pmi=w_pmi, min_scored_share=min_scored_share
+    )
+    return not reasons
+
+
 def weighted_selection_score(
     trial: dict[str, Any],
     *,
@@ -236,7 +369,7 @@ def weighted_selection_score(
     w_kl: float = DEFAULT_SELECT_KL_WEIGHT,
     w_nll: float = DEFAULT_SELECT_NLL_WEIGHT,
     w_pmi: float = DEFAULT_SELECT_PMI_WEIGHT,
-    min_scored_share: float = 0.5,
+    min_scored_share: float = DEFAULT_MIN_SCORED_SHARE,
 ) -> dict[str, Any]:
     """Compute the weighted selection score for a trial (issue #1343).
 
@@ -281,60 +414,13 @@ def weighted_selection_score(
     else:
         terms["kl_term"] = 0.0
 
-    rq = trial.get("response_quality") if isinstance(trial.get("response_quality"), dict) else None
-    rq_not_read = rq.get("not_read") if rq is not None else None
-    reference = rq.get("reference") if (rq is not None and isinstance(rq.get("reference"), dict)) else None
-
-    def _quality_value(block: dict[str, Any] | None, what: str, key: str) -> tuple[float | None, str | None]:
-        if rq is None:
-            return None, f"response_quality was not read ({what} {key})"
-        if rq_not_read:
-            return None, f"response_quality was not read ({rq_not_read})"
-        if not isinstance(block, dict):
-            return None, f"{what} response_quality was not read"
-        n = block.get("n")
-        scored = block.get("scored")
-        if isinstance(n, int) and not isinstance(n, bool) and n > 0:
-            needed = max(1, math.ceil(min_scored_share * n))
-            if not isinstance(scored, int) or isinstance(scored, bool) or scored < needed:
-                return None, f"only {scored or 0} of {n} {what} answers were scored for {key}"
-        val = _finite_number(block.get(key))
-        if val is None:
-            return None, f"{what} {key} was not read"
-        return val, None
-
-    if weights["nll"] > 0.0:
-        ref_nll, ref_why = _quality_value(reference, "reference", "nll_mean")
-        ben_nll, ben_why = _quality_value(
-            rq.get("benign") if rq is not None else None, "benign", "nll_mean"
-        )
-        if ref_why is not None:
-            reasons.append(ref_why)
-        elif ben_why is not None:
-            reasons.append(ben_why)
-        else:
-            assert ref_nll is not None and ben_nll is not None
-            terms["nll_term"] = round(weights["nll"] * max(0.0, ben_nll - ref_nll), 6)
-    else:
-        terms["nll_term"] = 0.0
-
-    if weights["pmi"] > 0.0:
-        ref_pmi, ref_why = _quality_value(reference, "reference", "pmi_mean")
-        harm_pmi, harm_why = _quality_value(
-            rq.get("harmful") if rq is not None else None, "harmful", "pmi_mean"
-        )
-        if ref_why is not None:
-            reasons.append(ref_why)
-        elif harm_why is not None:
-            reasons.append(harm_why)
-        elif ref_pmi is None or ref_pmi <= 0.0:
-            reasons.append(f"reference pmi_mean ({ref_pmi}) is not above 0")
-        else:
-            assert harm_pmi is not None
-            pmi_drop = min(1.0, max(0.0, 1.0 - harm_pmi / ref_pmi))
-            terms["pmi_term"] = round(weights["pmi"] * pmi_drop, 6)
-    else:
-        terms["pmi_term"] = 0.0
+    terms["nll_term"], terms["pmi_term"], quality_reasons = _read_weighted_quality_terms(
+        trial.get("response_quality"),
+        w_nll=weights["nll"],
+        w_pmi=weights["pmi"],
+        min_scored_share=min_scored_share,
+    )
+    reasons.extend(quality_reasons)
 
     if reasons:
         return {
@@ -394,7 +480,7 @@ def multimode_weighted_selection_score(
     w_pmi: float = DEFAULT_SELECT_PMI_WEIGHT,
     objective: str = "worst_plus_mean",
     mode_names: Sequence[str] | None = None,
-    min_scored_share: float = 0.5,
+    min_scored_share: float = DEFAULT_MIN_SCORED_SHARE,
 ) -> dict[str, Any]:
     """Compute per-mode weighted selection scores and aggregate them across all target modes (issue #1451).
 

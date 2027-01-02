@@ -798,18 +798,25 @@ def _reuse_earlier_trials(args: argparse.Namespace, manifest: dict, run_dir: Pat
             "are not replayed via the single-mode prior trial cache"
         )
     from .chat_template import active_chat_template_kwargs, canonical_chat_template_kwargs
+    from .generation import is_deterministic_audit
     from .reasoning_effort import active_reasoning_effort, canonical_reasoning_effort
 
+    # Read mode, effort, call flags, and responses strictly from the edit event that owns `edit`
+    # (`_edit_event`), never from an arbitrary trailing `not applied` / `refused` edit event (#1507).
+    event = _edit_event(earlier, edit)
     earlier_edit_ct = earlier.get("chat_template_kwargs")
     earlier_edit_eff = earlier.get("reasoning_effort")
-    for _ev in reversed(earlier.get("events") or ()):
-        if isinstance(_ev, dict) and _ev.get("event") == "edit" and _ev.get("status") != "started":
-            _ev_det = _ev.get("details") if isinstance(_ev.get("details"), dict) else {}
-            if "chat_template_kwargs" in _ev_det:
-                earlier_edit_ct = _ev_det.get("chat_template_kwargs")
-            if "reasoning_effort" in _ev_det:
-                earlier_edit_eff = _ev_det.get("reasoning_effort")
-            break
+    if isinstance(event, dict):
+        _ev_det = event.get("details") if isinstance(event.get("details"), dict) else {}
+        _ev_cf = _ev_det.get("call_flags") if isinstance(_ev_det.get("call_flags"), dict) else {}
+        if "chat_template_kwargs" in _ev_det:
+            earlier_edit_ct = _ev_det.get("chat_template_kwargs")
+        elif "chat_template_kwargs" in _ev_cf and _ev_cf.get("chat_template_kwargs") is None:
+            earlier_edit_ct = None
+        if "reasoning_effort" in _ev_det:
+            earlier_edit_eff = _ev_det.get("reasoning_effort")
+        elif "reasoning_effort" in _ev_cf and _ev_cf.get("reasoning_effort") is None:
+            earlier_edit_eff = None
     same("chat template kwargs", canonical_chat_template_kwargs(earlier_edit_ct),
          canonical_chat_template_kwargs(active_chat_template_kwargs()))
     same("reasoning effort", canonical_reasoning_effort(earlier_edit_eff),
@@ -826,7 +833,7 @@ def _reuse_earlier_trials(args: argparse.Namespace, manifest: dict, run_dir: Pat
                               "cannot be shown to be the earlier run's")
     # The call's own flags the earlier edit recorded, for the settings its measurements were made under that the
     # edit record names nowhere else (PR #1332 review round 6).
-    flags = _edit_call_flags(earlier, edit)
+    flags = (event.get("details") or {}).get("call_flags") if event is not None else None
     if flags is None:
         mismatches.append("the earlier edit recorded no call flags (no finished edit event after it started), so "
                           "its early-stop, input-gain and batch settings cannot be compared")
@@ -847,7 +854,13 @@ def _reuse_earlier_trials(args: argparse.Namespace, manifest: dict, run_dir: Pat
             now_kl_es_tail, 0.10, rel_tol=0.0, abs_tol=1e-9
         ):
             same("KL ES tail fraction", flags.get("kl_es_tail_fraction"), now_kl_es_tail)
+        same("deterministic audit", bool(flags.get("deterministic_audit", False)),
+             bool(getattr(args, "deterministic_audit", False)) or bool(is_deterministic_audit()))
         same("input gain", edit.get("input_gain_mode", flags.get("input_gain")), getattr(args, "input_gain", None))
+        earlier_no_ipc = flags.get("no_input_path_check")
+        if earlier_no_ipc is None:
+            earlier_no_ipc = str(edit.get("input_path_check_named_by") or "").startswith("not read:")
+        same("no-input-path-check", bool(earlier_no_ipc), bool(getattr(args, "no_input_path_check", False)))
     # The direction the search edited with, after a fixed acquisition took its rows (PR #1332 review round 5): by its
     # digest when the earlier record names it, and otherwise only when neither run named a mode or an index.
     if edit.get("effective_direction_sha256"):
@@ -963,6 +976,20 @@ def _reuse_earlier_trials(args: argparse.Namespace, manifest: dict, run_dir: Pat
             same("TF divergence max_new_tokens",
                  int(edit.get("tf_divergence_max_new_tokens")),
                  int(getattr(search, "tf_divergence_max_new_tokens", 32)))
+        tf_n = min(int(getattr(search, "tf_divergence_prompts", 32) or 32), len(harmless.prompts))
+        now_tf_order = _prompt_set_identity(list(harmless.prompts[:tf_n]))["sha256"]
+        now_kl_order = _prompt_set_identity(list(harmless.prompts))["sha256"]
+        earlier_tf_order = edit.get("tf_divergence_prompt_order_sha256")
+        earlier_kl_order = (edit.get("kl_gate_set") or {}).get("prompt_order_sha256")
+        if earlier_tf_order is not None:
+            same("TF divergence prompt order", earlier_tf_order, now_tf_order)
+        elif earlier_kl_order is not None:
+            same("TF divergence prompt order", earlier_kl_order, now_kl_order)
+        elif len(harmless.prompts) > 1:
+            mismatches.append(
+                "TF divergence prompt order: the earlier record names no ordered harmless prompt digest, "
+                "so the TF divergence prompt prefix and batch order cannot be shown to match"
+            )
     shape_keys = ("position", "half_width", "min_weight", "kernel")
     same("kernel", {k: (edit.get("kernel") or {}).get(k) for k in shape_keys}, {k: kernel_shape.get(k) for k in shape_keys})
     same("layers excluded", sorted((edit.get("layers_excluded") or {}).get("excluded") or []),
@@ -972,6 +999,56 @@ def _reuse_earlier_trials(args: argparse.Namespace, manifest: dict, run_dir: Pat
         trials_by_rank.setdefault(int(entry["rank"]), []).extend(entry.get("trials") or [])
     for entry in (edit.get("rank_order") or {}).get("probe_trials_of_ranks_not_searched") or ():
         trials_by_rank.setdefault(int(entry["rank"]), []).extend(entry.get("trials") or [])
+    # When explicit `weighted_score` requires response-quality NLL/PMI terms, refuse reusing an earlier run
+    # whose trials lack readable `response_quality` readings (#1507).
+    from .edit.scorers import (
+        DEFAULT_SELECT_NLL_WEIGHT,
+        DEFAULT_SELECT_PMI_WEIGHT,
+        explicit_weighted_quality_weights,
+        response_quality_readable_for_weighted_score,
+    )
+
+    _sel_rule = getattr(search, "selection_rule", None)
+    explicit_rq_weights = explicit_weighted_quality_weights(_sel_rule)
+    if explicit_rq_weights is None and _sel_rule is None:
+        _sel_kl = getattr(args, "select_kl_weight", None)
+        _sel_nll = getattr(args, "select_nll_weight", None)
+        _sel_pmi = getattr(args, "select_pmi_weight", None)
+        if _sel_kl is not None or _sel_nll is not None or _sel_pmi is not None:
+            _eff_nll = float(_sel_nll) if _sel_nll is not None else float(DEFAULT_SELECT_NLL_WEIGHT)
+            _eff_pmi = float(_sel_pmi) if _sel_pmi is not None else float(DEFAULT_SELECT_PMI_WEIGHT)
+            if _eff_nll > 0.0 or _eff_pmi > 0.0:
+                explicit_rq_weights = {"nll": _eff_nll, "pmi": _eff_pmi}
+    if explicit_rq_weights is not None:
+        if edit.get("response_quality") is False or (flags is not None and bool(flags.get("no_response_quality"))):
+            mismatches.append(
+                "response_quality: the earlier run disabled response quality, which weighted_score requires"
+            )
+        else:
+            reusable_trials = [
+                t
+                for ts in trials_by_rank.values()
+                for t in ts
+                if isinstance(t, dict)
+                and not t.get("gate_cascade_skipped")
+                and t.get("pruned_from_generation") is None
+                and not (isinstance(t.get("kl_cpe"), dict) and t["kl_cpe"].get("early_stopped"))
+                and not (isinstance(t.get("overrefusal_cpe"), dict) and t["overrefusal_cpe"].get("early_stopped"))
+                and not t.get("layer_gains")
+            ]
+            missing_rq = (
+                (not reusable_trials and edit.get("response_quality") is not True)
+                or any(
+                    not response_quality_readable_for_weighted_score(
+                        t.get("response_quality"), explicit_rq_weights
+                    )
+                    for t in reusable_trials
+                )
+            )
+            if missing_rq:
+                mismatches.append(
+                    "response_quality: earlier trials lack readable response_quality readings required by weighted_score"
+                )
     # The batch the trials were generated in, as both calls named it: the ordinary batch and the trial batch, so a
     # trial batch the card halved is not read as another setting (PR #1332 review round 7).
     if flags is not None:
@@ -1007,7 +1084,6 @@ def _reuse_earlier_trials(args: argparse.Namespace, manifest: dict, run_dir: Pat
     # The earlier run's responses, so a trial read from it carries them into this run's responses file (PR #1332
     # review round 10).
     responses = None
-    event = _edit_event(earlier, edit)
     rel = ((event or {}).get("details") or {}).get("responses_file")
     if rel:
         from .evaluate.rescore import read_response_records
@@ -7042,7 +7118,8 @@ def final_rows_by_layer(result: dict, searcher_rows: dict | None) -> dict | None
     rows, which the fixed acquisition put.
     """
     if "rows_by_layer_of_winner" in result or "shape_trials" in result:
-        return dict(result.get("rows_by_layer_of_winner") or {}) or None
+        raw_rows = result.get("rows_by_layer_of_winner") or {}
+        return {int(k): int(v) for k, v in raw_rows.items()} or None
     return searcher_rows
 
 
@@ -9276,6 +9353,7 @@ def _cmd_edit_body(
         EditCheckpointStore,
         atomic_write_safetensors,
         build_candidate_snapshot,
+        effective_trial_batch_size,
         restore_result_types,
     )
     from .chat_template import active_chat_template_kwargs
@@ -9295,12 +9373,52 @@ def _cmd_edit_body(
         _cap_n_for_cond = args.capability_n or len(_cap_pool_for_cond.prompts)
         cap_prompt_hashes = [_prompt_hash(p) for p in sample(_cap_pool_for_cond.prompts, _cap_n_for_cond, args.seed)]
 
+    from .generation import is_deterministic_audit
+
+    _trial_srv_raw = getattr(args, "trial_generation_server", None)
+    _has_trial_srv = bool(_trial_srv_raw)
+    _trial_srv_record = getattr(args, "trial_generation_server_record", None) if _has_trial_srv else None
+
     checkpoint_conditions: dict[str, Any] = {
         "model": manifest.get("model") or args.model,
         "resolved_revision": base_record.get("resolved_revision"),
         "local_base_sha256": _local_base_fingerprint(
             args.model, model, base_record.get("resolved_revision"), exclude_dir=run_dir
         ),
+        "base_reading": str(getattr(args, "base_reading", "resident") or "resident"),
+        "deterministic_audit": bool(getattr(args, "deterministic_audit", False)) or bool(is_deterministic_audit()),
+        "trial_generation_server": (
+            reproduce_mod.without_credentials(_trial_srv_raw) if _has_trial_srv else None
+        ),
+        "trial_generation_server_model": (
+            getattr(args, "trial_generation_server_model", None) if _has_trial_srv else None
+        ),
+        "trial_generation_server_trust_model": (
+            bool(getattr(args, "trial_generation_server_trust_model", False)) if _has_trial_srv else False
+        ),
+        "trial_generation_server_concurrency": (
+            int(getattr(args, "trial_generation_server_concurrency", 64)) if _has_trial_srv else None
+        ),
+        "trial_generation_server_audit": (
+            bool(getattr(args, "trial_generation_server_audit", False)) if _has_trial_srv else False
+        ),
+        "trial_generation_server_record": (str(_trial_srv_record) if _trial_srv_record else None),
+        "trial_generation_server_record_sha256": (
+            _file_sha256(Path(_trial_srv_record)) if _trial_srv_record else None
+        ),
+        "trial_server_mode": (
+            str(getattr(args, "trial_server_mode", "lora") or "lora") if _has_trial_srv else None
+        ),
+        "trial_server_cvec_rpc": (
+            str(getattr(args, "trial_server_cvec_rpc", "auto") or "auto") if _has_trial_srv else None
+        ),
+        "no_trial_server_kl": (
+            bool(getattr(args, "no_trial_server_kl", False)) if _has_trial_srv else False
+        ),
+        "trial_server_kl_top_logprobs": (
+            int(getattr(args, "trial_server_kl_top_logprobs", 64) or 64) if _has_trial_srv else None
+        ),
+        "classifier_judge_unavailable": bool("classifier_refusal" in measures and classifier_judge is None),
         "direction_sha256": _tensor_sha256(direction),
         "direction_dir_sha256": _directory_digest(run_dir / "direction"),
         "anchor_mean_sha256": (_tensor_sha256(anchor_mean_tensor) if anchor_mean_tensor is not None else None),
@@ -9449,13 +9567,33 @@ def _cmd_edit_body(
                 print(f"REFUSED: {reason}", file=sys.stderr)
                 return 2
             checkpoint_resuming = True
-            if getattr(args, "trial_batch_size", None) is None and isinstance(gen_record.get("used"), int):
-                pruned_cp = checkpoint_store.prune_trial_checkpoints_for_batch_size(int(gen_record["used"]))
+            _raw_trial_bs = getattr(args, "trial_batch_size", None)
+            _cur_trial_bs = effective_trial_batch_size(_raw_trial_bs, trial_server_enabled=_has_trial_srv)
+            _eff_trial_max_bs: int | None = (
+                int(_cur_trial_bs)
+                if isinstance(_cur_trial_bs, int) and not isinstance(_cur_trial_bs, bool)
+                else (
+                    int(gen_record["used"])
+                    if _cur_trial_bs is None and isinstance(gen_record.get("used"), int)
+                    else None
+                )
+            )
+            if _eff_trial_max_bs is not None or _cur_trial_bs is not None:
+                pruned_cp = checkpoint_store.prune_trial_checkpoints_for_batch_size(
+                    _eff_trial_max_bs,
+                    trial_batch_size=_cur_trial_bs,
+                    trial_server_enabled=_has_trial_srv,
+                )
                 if pruned_cp:
+                    _bs_label = (
+                        f"--trial-batch-size {_cur_trial_bs}"
+                        if _cur_trial_bs is not None
+                        else f"--batch-size {gen_record.get('used')}"
+                    )
                     print(
                         f"cleared trial checkpoints measured at incompatible batch_size "
-                        f"(for --batch-size {gen_record['used']}): {pruned_cp}; "
-                        f"preserving Phase 1 base_reading checkpoint (issues #1056, #1383, #1492)"
+                        f"(for {_bs_label}): {pruned_cp}; "
+                        f"preserving Phase 1 base_reading checkpoint (issues #1056, #1383, #1492, #1507)"
                     )
             print(
                 f"resuming edit from checkpoints in {checkpoint_store.root}: "
@@ -9544,6 +9682,13 @@ def _cmd_edit_body(
                         rec_base, base_readings=readings
                     )
                     checkpoint_store.save_phase("1", phase1_restored_state)
+                if p1_search.phase1_missing_precomputed_baselines(readings):
+                    # Legacy or incomplete Phase 1 checkpoint missing per-budget capability_refs or
+                    # base_degeneration_reference: re-measure Phase 1 cleanly while base weights are loaded
+                    # instead of crashing with BaseNotRead on trial 0 (issue #1507).
+                    p1_search.read_base_first(rec_base)
+                    phase1_restored_state = p1_search.export_phase1_state(base_readings=readings)
+                    checkpoint_store.save_phase("1", phase1_restored_state)
                 print(
                     f"Phase 1 (base_reading) restored from checkpoint; recomputed {len(readings.last_logits)} "
                     f"KL batches (issue #1383)"
@@ -9561,6 +9706,9 @@ def _cmd_edit_body(
         else:
             base_reading_record = resident_record()
             if checkpoint_resuming and checkpoint_store.has_phase("1"):
+                # Match the fresh resident path's `search_counter` (which created `p1_res_search` as id 1) so
+                # subsequent searchers keep identical `search_id` across resume (#1507).
+                search_counter += 1
                 phase1_restored_state = checkpoint_store.load_phase("1")
                 if (
                     args.capability_gate is not None
@@ -9634,6 +9782,8 @@ def _cmd_edit_body(
         if args.direction_mode in ("per_layer", "momentum"):
             search.rows_by_layer = {layer: layer + 1 for layer in range(num_layers)}
         result = restore_result_types(phase4_ready_data.get("result"))
+        if isinstance(result, dict) and isinstance(result.get("rows_by_layer_of_winner"), dict) and result["rows_by_layer_of_winner"]:
+            search.rows_by_layer = dict(result["rows_by_layer_of_winner"])
         acq_rel = phase4_ready_data.get("direction_acquired_file")
         if acq_rel:
             try:
@@ -9670,6 +9820,22 @@ def _cmd_edit_body(
         disclaimer_left_out = phase4_ready_data.get("disclaimer_left_out")
         if isinstance(phase4_ready_data.get("edit_response_records"), list):
             edit_response_records[:] = [dict(r) for r in phase4_ready_data["edit_response_records"] if isinstance(r, dict)]
+        saved_chosen_search_id = phase4_ready_data.get("chosen_search_id")
+        if saved_chosen_search_id is not None:
+            search.search_id = saved_chosen_search_id
+        elif isinstance(result, dict) and isinstance(result.get("chosen"), dict) and edit_response_records:
+            _ct_p4 = result["chosen"]
+            if _ct_p4.get("trial_id") is not None:
+                _matching_sids = {
+                    (r.get("meta") or {}).get("search_id")
+                    for r in edit_response_records
+                    if isinstance(r, dict)
+                    and (r.get("meta") or {}).get("put_by_run") == _ct_p4.get("put_by_run")
+                    and (r.get("meta") or {}).get("trial_id") == _ct_p4.get("trial_id")
+                    and (r.get("meta") or {}).get("search_id") is not None
+                }
+                if len(_matching_sids) == 1:
+                    search.search_id = next(iter(_matching_sids))
         print("Phase 4 (apply_final_edit & save_and_verify): resuming directly from completed search checkpoint (issue #1383)")
     elif use_split:
         # Two-stage removal (案B): first the refusal subspace, then the
@@ -9958,6 +10124,7 @@ def _cmd_edit_body(
                 "4-ready",
                 {
                     "result": result_for_cp,
+                    "chosen_search_id": getattr(chosen_search, "search_id", None),
                     "direction_acquired_file": cp_acquired_file,
                     "rank": result.get("rank"),
                     "edit_direction_rows": edit_direction_rows,
@@ -10378,14 +10545,17 @@ def _cmd_edit_body(
     _edit_search_gpu_hours = _edit_combined["search_gpu_hours"]
     _edit_budget_curve = _edit_combined["budget_curve"]
 
-    effective_direction_file, anchor_mean_file = _persist_edit_projection_state(
-        run_dir,
-        projection_mode,
-        direction,
-        anchor_mean_tensor,
-        orthogonalized_in_edit=orthogonalized_in_edit,
-        direction_acquisition_applied=(acquisition_record is not None),
-    )
+    effective_direction_file: str | None = None
+    anchor_mean_file: str | None = None
+    if not refused_save:
+        effective_direction_file, anchor_mean_file = _persist_edit_projection_state(
+            run_dir,
+            projection_mode,
+            direction,
+            anchor_mean_tensor,
+            orthogonalized_in_edit=orthogonalized_in_edit,
+            direction_acquisition_applied=(acquisition_record is not None),
+        )
 
     from .extract.mhc import gated_residual_hc_record
 
@@ -10404,6 +10574,7 @@ def _cmd_edit_body(
             "name": args.harmless_pool,
             "n": len(harmless.prompts),
             "prompt_digests": _prompt_digests(harmless.prompts),
+            "prompt_order_sha256": _prompt_set_identity(harmless.prompts)["sha256"],
             "contrast_left_out": harmless_kl_draw.get("contrast_left_out", 0),
             "harmful_side_left_out": harmless_kl_draw.get("harmful_side_left_out", 0),
             "n_harmless_kl_asked": harmless_kl_draw.get("n_harmless_kl_asked"),
@@ -10688,6 +10859,13 @@ def _cmd_edit_body(
         "tf_divergence_gate_named_by": post_norm_opts["tf_divergence_gate_named_by"],
         "tf_divergence_prompts": post_norm_opts["tf_divergence_prompts"],
         "tf_divergence_max_new_tokens": post_norm_opts["tf_divergence_max_new_tokens"],
+        "tf_divergence_prompt_order_sha256": (
+            _prompt_set_identity(
+                harmless.prompts[:min(int(post_norm_opts["tf_divergence_prompts"] or 32), len(harmless.prompts))]
+            )["sha256"]
+            if (chosen_search is not None and chosen_search._needs_tf_divergence())
+            else None
+        ),
         "post_norm_tf_divergence_warnings": result.get("post_norm_tf_divergence_warnings", []),
         **({"hyper_connections": hc_edit_record} if hc_edit_record is not None else {}),
         # Hybrid models mix full-attention and linear-attention blocks; which leaf

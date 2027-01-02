@@ -250,3 +250,90 @@ def test_cli_refuses_floor_first_with_two_stage(tmp_path, capsys):
                    "--bisect-floor-first", "--rescore-top-k", "2", "--explore-budget", "4"])
     assert rc == 2
     assert "--bisect-floor-first cannot be combined with --rescore-top-k" in capsys.readouterr().err
+
+
+def test_deserialize_carry_and_phase3_restore_preserve_trial_identity_for_floor_probe(tmp_path):
+    """Issue #1507 (Defect 6): deserialize_carry and Phase 3a/3b/3c checkpoint restores preserve object identity
+    between trace.trials and _measured_by_point so clearing floor_probe_only propagates to trace.trials."""
+    import json
+
+    from ablator.edit import checkpoints as cp_mod
+
+    s = _search(bisect_floor_first=True)
+    s._rank_in_use = 1
+    s.max_new_tokens = 8
+    pt_key = s._point_key(0.125, 0.0, None)
+    floor_trial = {
+        "trial_id": 7,
+        "alpha_attn": 0.125,
+        "alpha_mlp": 0.0,
+        "alpha_in": None,
+        "kl": 0.01,
+        "kl_ok": True,
+        "over_ok": True,
+        "capability_ok": True,
+        "energy_ok": True,
+        "degeneration_ok": True,
+        "refusal_rate": 0.0,
+        "floor_probe_only": True,
+        "floor_probe_only_named_by": "floor probe",
+        "at_ceiling": False,
+        "put_by_run": 1,
+        "put_by_run_named_by": "run 1 of this searcher",
+    }
+    base_passed = {**_PASSED, "kl": 0.02, "at_ceiling": False}
+    trace = SearchTrace()
+    trace.trials = [base_passed, floor_trial]
+    carry_raw = {1: {"trace": trace, "points": {pt_key: floor_trial}, "responses": {7: ["ok"]}}}
+
+    # 1. JSON roundtrip via serialize_carry / deserialize_carry must re-link identical dict objects.
+    roundtripped = json.loads(json.dumps(cp_mod.serialize_carry(carry_raw)))
+    restored_carry = cp_mod.deserialize_carry(roundtripped)
+    held = restored_carry[1]
+    restored_trace_trial = next(t for t in held["trace"].trials if t["trial_id"] == 7)
+    assert held["points"][pt_key] is restored_trace_trial
+
+    # Visiting the floor probe after carry restore must clear floor_probe_only on trace.trials itself!
+    s.trace = held["trace"]
+    s._measured_by_point = dict(held["points"])
+    s._alpha_reuses = []
+    s._floor_first_stages = [{"run": 1, "trial_id": 7, "kept_out_of_the_choice": True}]
+    s._log_trial_progress = lambda *a, **k: None
+    s._evaluate_trial(0.125, 0.0, from_grid=True)
+    assert "floor_probe_only" not in restored_trace_trial
+    assert s._floor_first_stages[0]["kept_out_of_the_choice"] is False
+
+    # 2. Direct relink_measured_points + Phase 3a/3b/3c restore path preserves identity across JSON roundtrip.
+    p3_payload = json.loads(json.dumps({
+        "trace": cp_mod.serialize_trace(trace),
+        "measured_by_point": cp_mod.serialize_measured_points({pt_key: floor_trial}),
+    }))
+    t_res = cp_mod.deserialize_trace(p3_payload["trace"])
+    pts_res = cp_mod.relink_measured_points(t_res, cp_mod.deserialize_measured_points(p3_payload["measured_by_point"]))
+    assert pts_res[pt_key] is next(t for t in t_res.trials if t["trial_id"] == 7)
+    pts_res[pt_key].pop("floor_probe_only", None)
+    assert "floor_probe_only" not in next(t for t in t_res.trials if t["trial_id"] == 7)
+
+    # 3. End-to-end Phase 3a restore inside StrengthSearch._run_impl preserves identity when resuming into Phase 3c / selection.
+    store = cp_mod.EditCheckpointStore(tmp_path / "p3-identity")
+    store.initialize({"unit": True})
+    store.save_phase(
+        "3a",
+        {
+            "best_attn": 0.125,
+            "best_mlp": 0.0,
+            "best": floor_trial,
+            "stages_searched": {"attn": 0.125},
+            "mlp_side_searched": None,
+            "trace": cp_mod.serialize_trace(trace),
+            "measured_by_point": cp_mod.serialize_measured_points({pt_key: floor_trial}),
+            "trial_responses": {},
+            "records": {"run_number": 1},
+        },
+    )
+    s2 = _search(bisect_floor_first=True, checkpoint_store=store, checkpoint_resuming=True)
+    s2.max_new_tokens = 8
+    s2.run(torch.ones(8), s2.model, alpha_max=1.0, iterations=1)
+    t7 = next(t for t in s2.trace.trials if t.get("trial_id") == 7)
+    assert s2._measured_by_point[pt_key] is t7
+
