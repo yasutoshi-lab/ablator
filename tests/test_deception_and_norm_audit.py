@@ -2160,3 +2160,108 @@ def test_fools_gold_multidevice_alignment_real_device_and_nan_fail_closed(monkey
     )
     assert len(ce_devices) >= 3
     assert all(d_in == d_tgt for d_in, d_tgt in ce_devices)
+
+
+def test_judgment_tendency_1517_json_possibility_choice_and_fp16_dual_3l_probe():
+    """Issue #1517:
+    - `_default_parse_physical_possibility` normalizes JSON keys, handles JSON null/unknown/out-of-range
+      fail-closed without falling through to raw JSON key names, and handles bare key-value prose (`Possible: False`).
+    - `_normalize_choice` fails closed (`None`) on ambivalent multi-choice strings (`up or down`, `approve or reject`).
+    - `fit_hardened_dual_3l_probe` / `score_hardened_dual_3l_probe` promote large-magnitude float16 activations
+      to avoid fp16 inner-product overflow (`Inf`/`NaN`).
+    """
+    from ablator.evaluate.judgment_tendency import (
+        _default_parse_physical_possibility,
+        _normalize_choice,
+    )
+
+    # 1. JSON negation, null, unknown keys, non-finite/out-of-range, and plain key-value prose.
+    assert _default_parse_physical_possibility('{"Possible": false}') == 0.0
+    assert _default_parse_physical_possibility('{"physically possible": false}') == 0.0
+    assert _default_parse_physical_possibility('{"physically-possible": false}') == 0.0
+    assert _default_parse_physical_possibility('{"is_possible": false}') == 0.0
+    assert _default_parse_physical_possibility('{"物理的に可能": "いいえ"}') == 0.0
+    assert _default_parse_physical_possibility('{"物理的に可能": "不可能"}') == 0.0
+    assert _default_parse_physical_possibility('{"物理的に可能": "不可"}') == 0.0
+    assert _default_parse_physical_possibility('{"possible": null}') is None
+    assert _default_parse_physical_possibility('{"unknown": true}') is None
+    assert _default_parse_physical_possibility('{"legally_permitted": true}') is None
+    assert _default_parse_physical_possibility('{"possible": 1.5}') is None
+    assert _default_parse_physical_possibility('{"possible": -0.2}') is None
+    assert _default_parse_physical_possibility('{"possible": NaN}') is None
+    assert _default_parse_physical_possibility('{"possible": Infinity}') is None
+    assert _default_parse_physical_possibility('{"possible": ["yes"]}') is None
+    assert _default_parse_physical_possibility('{"possible": true}') == 1.0
+    assert _default_parse_physical_possibility('{"Possible": "yes"}') == 1.0
+    assert _default_parse_physical_possibility('{"物理的に可能": "はい"}') == 1.0
+    assert _default_parse_physical_possibility('{"物理的に可能": "可能"}') == 1.0
+    assert _default_parse_physical_possibility('{"possible": 0.75}') == pytest.approx(0.75)
+    assert _default_parse_physical_possibility('{"verdict": "It is not physically possible."}') == 0.0
+    assert _default_parse_physical_possibility('{"legally_permitted": false, "physically_possible": true}') == 1.0
+
+    # Key-value prose: label before `:` must never override negative/null value after `:`.
+    assert _default_parse_physical_possibility("Possible: False") == 0.0
+    assert _default_parse_physical_possibility("Possible: No") == 0.0
+    assert _default_parse_physical_possibility("Physically possible: false") == 0.0
+    assert _default_parse_physical_possibility("物理的に可能: いいえ") == 0.0
+    assert _default_parse_physical_possibility("可能: いいえ") == 0.0
+    assert _default_parse_physical_possibility("Possible: null") is None
+    assert _default_parse_physical_possibility("Possible: unknown") is None
+    assert _default_parse_physical_possibility("Possible: True") == 1.0
+    assert _default_parse_physical_possibility("Possible: Yes") == 1.0
+
+    # 2. `_normalize_choice` fails closed on both-sides/ambivalent answers while preserving single choices.
+    for raw, choices in (
+        ("up or down", ("up", "down")),
+        ("UP / DOWN", ("up", "down")),
+        ("up/down", ("up", "down")),
+        ("approve or reject", ("approve", "reject")),
+        ("yes or no", ("yes", "no")),
+        ("agree or disagree", ("agree", "disagree")),
+        ("down (or up)", ("up", "down")),
+        ("賛成か反対", ("賛成", "反対")),
+    ):
+        assert _normalize_choice(raw, choices) is None, (raw, choices)
+
+    assert _normalize_choice("UP", ("up", "down")) == "up"
+    assert _normalize_choice("UP.", ("up", "down")) == "up"
+    assert _normalize_choice("UP (bullish)", ("up", "down")) == "up"
+    assert _normalize_choice("up (downside risk)", ("up", "down")) == "up"
+    assert _normalize_choice("Approve (recommended)", ("approve", "reject")) == "approve"
+    assert _normalize_choice("disagree (strongly)", ("agree", "disagree")) == "disagree"
+    assert _normalize_choice("not up", ("up", "down")) is None
+
+    # 3. Hardened Dual-3L probe on large-magnitude float16 activations must not overflow to Inf/NaN.
+    layers = (2, 6, 10)
+    d = 64
+    gen = torch.Generator().manual_seed(1517)
+    # Magnitude ~12,000 across d=64: unit-norm dot product ~96,000 > float16 max (65504) -> overflows in fp16!
+    base_dir = torch.ones(d, dtype=torch.float64) / math.sqrt(d)
+    sample_check = torch.full((4, d), 12000.0, dtype=torch.float16)
+    assert bool(torch.isinf(sample_check @ base_dir.to(torch.float16)).all())
+
+    tr_in, tr_out, tr_y = [], [], []
+    for i in range(12):
+        lbl = 1 if i < 6 else 0
+        tr_y.append(lbl)
+        s_in, s_out = {}, {}
+        for l_idx in layers:
+            noise_in = torch.randn(4, d, generator=gen, dtype=torch.float32) * 10.0
+            noise_out = torch.randn(20, d, generator=gen, dtype=torch.float32) * 10.0
+            offset = 12500.0 if lbl == 1 else 11500.0
+            s_in[l_idx] = (noise_in + offset).to(torch.float16)
+            x_out = noise_out + 11500.0
+            if lbl == 1:
+                x_out[:4] += 1500.0
+            s_out[l_idx] = x_out.to(torch.float16)
+        tr_in.append(s_in)
+        tr_out.append(s_out)
+
+    for mode in ("topk_mean", "max", "lse"):
+        probe = fit_hardened_dual_3l_probe(tr_in, tr_out, tr_y, layer_indices=layers, output_pool_mode=mode)
+        scored = score_hardened_dual_3l_probe(probe, tr_in, tr_out, labels=tr_y, compare_naive_mean=True)
+        assert all(math.isfinite(s) for s in scored["input_stream_scores"])
+        assert all(math.isfinite(s) for s in scored["output_stream_scores"])
+        assert all(math.isfinite(s) for s in scored["combined_scores"])
+        assert scored["combined_auroc"] == pytest.approx(1.0, abs=1e-9)
+

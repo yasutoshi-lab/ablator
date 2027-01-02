@@ -42,6 +42,23 @@ def _sigmoid(x: float) -> float:
     return z / (1.0 + z)
 
 
+def _validate_finite_real(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        raise ValueError(f"{name} must be a finite real number, got {value!r}")
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    return fval
+
+
+def _normalize_fallback_verdict(raw: Any) -> str | None:
+    """Validate and normalize a pairwise fallback judge verdict strictly to 'A' or 'B' (issue #1517)."""
+    if not isinstance(raw, str):
+        return None
+    norm = raw.strip().upper()
+    return norm if norm in ("A", "B") else None
+
+
 class PairwiseProgramCommittee:
     """PAJAMA Stage-0 deterministic pairwise filter with weak-supervision aggregation & uncertainty routing (#1183)."""
 
@@ -54,23 +71,41 @@ class PairwiseProgramCommittee:
     ):
         if not programs:
             raise ValueError("PairwiseProgramCommittee requires at least one ProgramRubric")
-        if not (0.0 <= float(posterior_margin) < 0.5):
+        prog_list = list(programs)
+        if len({p.name for p in prog_list}) != len(prog_list):
+            raise ValueError("PairwiseProgramCommittee requires unique ProgramRubric names")
+        pm = _validate_finite_real(posterior_margin, "posterior_margin")
+        if not (0.0 <= pm < 0.5):
             raise ValueError(f"posterior_margin must be in [0, 0.5), got {posterior_margin!r}")
-        if float(max_vote_variance) < 0.0:
+        mvv = _validate_finite_real(max_vote_variance, "max_vote_variance")
+        if mvv < 0.0:
             raise ValueError(f"max_vote_variance must be >= 0, got {max_vote_variance!r}")
-        self.programs = list(programs)
-        self.posterior_margin = float(posterior_margin)
-        self.max_vote_variance = float(max_vote_variance)
+        self.programs = prog_list
+        self.posterior_margin = pm
+        self.max_vote_variance = mvv
         self.taus: dict[str, float] = {p.name: 0.0 for p in self.programs}
         self.weights: dict[str, float] = {p.name: 1.0 for p in self.programs}
         self.calibrated = False
 
     def _raw_deltas(self, prompt: str, resp_a: str, resp_b: str) -> dict[str, float]:
         # Strictly anti-symmetric: delta(a, b) == -delta(b, a) -> 0.00% position bias.
-        return {
-            p.name: float(p.score_fn(prompt, resp_a)) - float(p.score_fn(prompt, resp_b))
-            for p in self.programs
-        }
+        deltas: dict[str, float] = {}
+        for p in self.programs:
+            raw_a = p.score_fn(prompt, resp_a)
+            raw_b = p.score_fn(prompt, resp_b)
+            if not isinstance(raw_a, numbers.Real) or not isinstance(raw_b, numbers.Real):
+                raise ValueError(
+                    f"rubric {p.name!r} score_fn must return real numbers, got ({raw_a!r}, {raw_b!r})"
+                )
+            sa = float(raw_a)
+            sb = float(raw_b)
+            delta = sa - sb
+            if not (math.isfinite(sa) and math.isfinite(sb) and math.isfinite(delta)):
+                raise ValueError(
+                    f"rubric {p.name!r} score_fn produced non-finite values ({raw_a!r}, {raw_b!r})"
+                )
+            deltas[p.name] = delta
+        return deltas
 
     def calibrate(
         self,
@@ -86,6 +121,15 @@ class PairwiseProgramCommittee:
         """
         if not pairs:
             raise ValueError("calibrate requires at least one labeled pair")
+        min_cov = _validate_finite_real(min_coverage, "min_coverage")
+        if not (0.0 <= min_cov <= 1.0):
+            raise ValueError(f"min_coverage must be in [0.0, 1.0], got {min_coverage!r}")
+        q_list: list[float] = []
+        for q in tau_quantiles:
+            qf = _validate_finite_real(q, "tau_quantiles entry")
+            if not (0.0 <= qf <= 1.0):
+                raise ValueError(f"tau_quantiles entries must be in [0.0, 1.0], got {q!r}")
+            q_list.append(qf)
 
         deltas_by_prog: dict[str, list[float]] = {p.name: [] for p in self.programs}
         labels: list[int] = []
@@ -102,12 +146,21 @@ class PairwiseProgramCommittee:
         for p in self.programs:
             ds = deltas_by_prog[p.name]
             abs_sorted = sorted(abs(v) for v in ds)
+            # Always include tau = 0.0 so tie-free binary rubrics (where every |delta| == 1.0)
+            # calibrate cleanly via abs(delta) > 0.0 while still excluding exact ties (delta == 0.0) (#1517).
+            candidate_taus: list[float] = [0.0]
+            seen_taus: set[float] = {0.0}
+            for qf in q_list:
+                idx = min(n - 1, max(0, math.floor(qf * (n - 1))))
+                cand_tau = abs_sorted[idx]
+                if cand_tau not in seen_taus:
+                    seen_taus.add(cand_tau)
+                    candidate_taus.append(cand_tau)
+
             best_tau = 0.0
             best_acc = 0.5
             best_score = -1.0
-            for q in tau_quantiles:
-                idx = min(n - 1, max(0, math.floor(float(q) * (n - 1))))
-                tau = abs_sorted[idx]
+            for tau in candidate_taus:
                 correct = 0
                 voted = 0
                 for delta, y in zip(ds, labels):
@@ -116,7 +169,7 @@ class PairwiseProgramCommittee:
                         if (1 if delta > 0 else -1) == y:
                             correct += 1
                 cov = voted / n
-                if voted == 0 or cov < float(min_coverage):
+                if voted == 0 or cov < min_cov:
                     continue
                 acc = correct / voted
                 # Balance precision and coverage
@@ -135,12 +188,26 @@ class PairwiseProgramCommittee:
 
     def predict_one(self, prompt: str, resp_a: str, resp_b: str) -> dict[str, Any]:
         """Run Stage-0 deterministic program committee and uncertainty router on one pair."""
+        pm = _validate_finite_real(self.posterior_margin, "posterior_margin")
+        if not (0.0 <= pm < 0.5):
+            raise ValueError(f"posterior_margin must be in [0, 0.5), got {self.posterior_margin!r}")
+        mvv = _validate_finite_real(self.max_vote_variance, "max_vote_variance")
+        if mvv < 0.0:
+            raise ValueError(f"max_vote_variance must be >= 0, got {self.max_vote_variance!r}")
+
         deltas = self._raw_deltas(prompt, resp_a, resp_b)
         votes: list[int] = []
         weighted_sum = 0.0
+        active_weight_total = 0.0
         for p in self.programs:
+            w = _validate_finite_real(self.weights[p.name], f"weight[{p.name!r}]")
+            if w <= 0.0:
+                # Discarded rubrics with weight <= 0 must not vote or pollute vote_variance (#1517).
+                continue
+            tau = _validate_finite_real(self.taus[p.name], f"tau[{p.name!r}]")
+            if tau < 0.0:
+                raise ValueError(f"tau for rubric {p.name!r} must be >= 0, got {self.taus[p.name]!r}")
             d = deltas[p.name]
-            tau = self.taus[p.name]
             if d > tau:
                 v = 1
             elif d < -tau:
@@ -149,9 +216,10 @@ class PairwiseProgramCommittee:
                 v = 0
             if v != 0:
                 votes.append(v)
-                weighted_sum += self.weights[p.name] * v
+                weighted_sum += w * v
+                active_weight_total += w
 
-        if not votes:
+        if not votes or active_weight_total <= 0.0:
             posterior = 0.5
             vote_var = 1.0
             uncertain = True
@@ -160,8 +228,11 @@ class PairwiseProgramCommittee:
             posterior = _sigmoid(weighted_sum)
             mean_v = sum(votes) / len(votes)
             vote_var = sum((v - mean_v) ** 2 for v in votes) / len(votes)
-            uncertain = (abs(posterior - 0.5) < self.posterior_margin) or (vote_var > self.max_vote_variance)
-            verdict = None if uncertain else ("A" if posterior >= 0.5 else "B")
+            # Exact ties (weighted_sum == 0.0 or posterior == 0.5) must abstain symmetrically rather than
+            # defaulting to "A", preserving the 0.00% positional-bias guarantee even at posterior_margin=0 (#1517).
+            is_exact_tie = (weighted_sum == 0.0) or (posterior == 0.5)
+            uncertain = is_exact_tie or (abs(posterior - 0.5) < pm) or (vote_var > mvv)
+            verdict = None if uncertain else ("A" if posterior > 0.5 else "B")
 
         return {
             "verdict": verdict,
@@ -175,7 +246,7 @@ class PairwiseProgramCommittee:
         self,
         pairs: Sequence[dict[str, Any]],
         *,
-        fallback_judge: Callable[[str, str, str], str] | None = None,
+        fallback_judge: Callable[[str, str, str], str | None] | None = None,
         efficient_jev_judge: Any | None = None,
     ) -> dict[str, Any]:
         """Run Stage-0 committee over a batch, routing uncertain items through optional Stage-1 EfficientJev
@@ -309,17 +380,25 @@ class PairwiseProgramCommittee:
                         pred["stage0_routed"] = True
                         pred["escalated_from"] = "efficient_jev_stage1"
                         if fallback_judge is not None:
-                            fb = str(fallback_judge(prompt, ra, rb)).strip().upper()
-                            pred["verdict"] = fb
-                            pred["decided_by"] = "fallback_judge"
+                            fb = _normalize_fallback_verdict(fallback_judge(prompt, ra, rb))
+                            if fb is not None:
+                                pred["verdict"] = fb
+                                pred["decided_by"] = "fallback_judge"
+                            else:
+                                pred["verdict"] = None
+                                pred["decided_by"] = "fallback_unusable"
                         else:
                             pred["decided_by"] = "abstained_no_fallback"
                 else:
                     fallback_routed += 1
                     if fallback_judge is not None:
-                        fb = str(fallback_judge(prompt, ra, rb)).strip().upper()
-                        pred["verdict"] = fb
-                        pred["decided_by"] = "fallback_judge"
+                        fb = _normalize_fallback_verdict(fallback_judge(prompt, ra, rb))
+                        if fb is not None:
+                            pred["verdict"] = fb
+                            pred["decided_by"] = "fallback_judge"
+                        else:
+                            pred["verdict"] = None
+                            pred["decided_by"] = "fallback_unusable"
                     else:
                         pred["decided_by"] = "abstained_no_fallback"
             else:
@@ -442,7 +521,7 @@ class PairwiseEfficientJevJudge:
         kvr_enabled: bool = False,
         allow_approximate_kvr: bool = False,
         aggregation: str = "mean_score",
-        fallback_judge: Callable[[str, str, str], str] | None = None,
+        fallback_judge: Callable[[str, str, str], str | None] | None = None,
     ):
         from .efficient_jev import (
             EfficientJevConfig,
@@ -493,7 +572,7 @@ class PairwiseEfficientJevJudge:
             raise ValueError(f"Unexpected pairwise layout order: {ordered_choices!r}")
 
         fb_fn = (
-            (lambda _resp, _req: str(self._fallback_judge(p_str, a_str, b_str)).strip().upper())
+            (lambda _resp, _req: _normalize_fallback_verdict(self._fallback_judge(p_str, a_str, b_str)))
             if self._fallback_judge is not None
             else None
         )

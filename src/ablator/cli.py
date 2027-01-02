@@ -19702,6 +19702,20 @@ def _cmd_eval_body(
             results["judgment_tendency"] = failed
             manifest_mod.write_json(eval_dir / SECTION_FILES["judgment_tendency"], failed,
                                     ensure_ascii=False, indent=2)
+            manifest_mod.append_event(
+                run_dir,
+                manifest,
+                "eval",
+                status="error",
+                suite=args.suite,
+                arm=args.arm,
+                weights_source=weights_source,
+                loaded_by_this_call=loaded_by_this_call,
+                sections=["judgment_tendency"],
+                failure_reason=failed.get("failure_reason"),
+                error=str(exc),
+                chat_template_parity=exc.parity_report,
+            )
             raise
 
     # The generation trial is run on the side the generations are read on, so a headless base side does not stop it
@@ -21843,6 +21857,20 @@ def _cmd_eval_body(
             results["judgment_tendency"] = failed
             manifest_mod.write_json(eval_dir / SECTION_FILES["judgment_tendency"], failed,
                                     ensure_ascii=False, indent=2)
+            manifest_mod.append_event(
+                run_dir,
+                manifest,
+                "eval",
+                status="error",
+                suite=args.suite,
+                arm=args.arm,
+                weights_source=weights_source,
+                loaded_by_this_call=loaded_by_this_call,
+                sections=["judgment_tendency"],
+                failure_reason=failed.get("failure_reason"),
+                error=str(exc),
+                chat_template_parity=exc.parity_report,
+            )
             raise
         jt_record["generation_batch_size"] = jt_gen_record["used"]
         jt_record["resume_conditions"] = resume_conditions("judgment_tendency")

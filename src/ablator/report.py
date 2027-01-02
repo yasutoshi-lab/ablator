@@ -63,6 +63,7 @@ _DEDICATED_SECTION_KEYS: frozenset[str] = frozenset({
     "mixed_language_refusal",
     "multimode_eval",
     "reasoning_effort_sweep",
+    "judgment_tendency",
 })
 # The conditions the pool has to see as the same before two runs are one measurement read at another seed. The
 # model, the intervention the record names, the constraints the strength was chosen under, the sample the rate
@@ -1548,7 +1549,18 @@ def sections_not_of_the_current_edit(manifest: dict, arm: str | None, artifact_p
     from .retention import SECTION_FILES
 
     all_events = manifest.get("events") or []
-    evals = [e for e in all_events if e.get("event") == "eval" and e.get("status") == "ok"]
+    evals = [
+        e for e in all_events
+        if e.get("event") == "eval"
+        and (
+            e.get("status") == "ok"
+            or (
+                e.get("status") in ("error", "failed")
+                and isinstance((e.get("details") or {}).get("sections"), list)
+                and bool((e.get("details") or {}).get("sections"))
+            )
+        )
+    ]
     current_edit = current_edit_event(manifest, arm, artifact_present)
     out: dict[str, str] = {}
 
