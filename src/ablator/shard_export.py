@@ -565,6 +565,9 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
             shard_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             shard_cfg = {}
+    cfg_model_type = shard_cfg.get("model_type") if isinstance(shard_cfg, dict) else None
+    model_type = str(model_type or cfg_model_type or "").lower()
+    if cfg_path.exists() or cfg_path.is_symlink():
         from .edit.weights import hyper_connection_streams
         from .extract.mhc import is_supported_gated_residual_hc_config
 
@@ -719,13 +722,21 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
     # A record that puts a strength on the input side is written by this path on the side the record named: the
     # classification reads the path from the names the checkpoint holds, so a family the tables do not name is not
     # guessed and the record names the reason the write stopped (issue #144, review round 3, issue #508). A record
-    # with no rule version is written with the formula issue #144 wrote.
-    from .edit.input_gain import (ATTENTION_INPUT_NORMS, ATTENTION_INPUT_NORM_FORMS, INPUT_GAIN_RULE,
-                                  classify_input_path_from_names, input_norm_name)
+    # with no rule version or explicit `ignore` mode runs the formula issue #144 wrote without reading any norm,
+    # so it does not require `ATTENTION_INPUT_NORMS` (issue #1505).
+    from .edit.input_gain import (
+        ATTENTION_INPUT_NORMS,
+        INPUT_GAIN_RULE,
+        classify_input_path_from_names,
+        input_norm_name,
+        rebuild_mode,
+    )
 
-    if target_has_input_side(edit_targets) and any(v for _, _, _, i in passes for v in i.values()):
-        reached = sorted(name for name in mapping if leaf_of(name) in active_in_suffixes and in_decoder(name))
-        if reached and (model_type or "").lower() not in ATTENTION_INPUT_NORMS:
+    input_gain_mode = rebuild_mode({"input_gain": input_gain_block, "input_gain_rule": input_gain_rule})
+    if (input_gain_mode != "ignore" and target_has_input_side(edit_targets)
+            and any(v for _, _, _, i in passes for v in i.values())):
+        reached = sorted(name for name, kind in targets.items() if kind == "attn_in")
+        if reached and model_type not in ATTENTION_INPUT_NORMS:
             return {"path": str(out), "streamed": False,
                     "reason": (f"the record puts a strength on the input side ({reached[0]} and others), and the "
                                f"family table this code puts names no path for {model_type or 'this family'}, so the "
@@ -765,11 +776,6 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
     gains = {name: (input_gain_name(name) if targets[name] == "attn_in"
                     else (gain_name(name, set(mapping), targets[name], model_type) if post_norm else None))
              for name in targets}
-    # The mode the record named, read through the same rule the eval and the adapter path use: a record with no
-    # rule version is written with the formula issue #144 wrote (issue #508, review round 1).
-    from .edit.input_gain import rebuild_mode
-
-    input_gain_mode = rebuild_mode({"input_gain": input_gain_block, "input_gain_rule": input_gain_rule})
     input_bias_kept: dict[str, str] = {}
     # The input-side biases this path copied, named apart from the weights it wrote (issue #262, issue #508, review
     # round 1). A name the run read as the input side but that carries no strength is not read as edited.

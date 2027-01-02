@@ -853,3 +853,26 @@ def test_the_centered_probe_is_read_in_the_dtype_the_norm_carries():
     entry2 = classify_input_paths(stub(rejects), ["model.layers.0.self_attn.q_proj"], 8, verify=False)[
         "model.layers.0.self_attn.q_proj"]
     assert entry2["reading"] == "unreadable" and "could not be read as a diagonal gain" in entry2["read_as"]
+
+
+def test_attention_input_norms_and_forms_table_parity_including_phi():
+    """Issue #1505: every non-direct family in ATTENTION_INPUT_NORMS must declare its norm form in
+    ATTENTION_INPUT_NORM_FORMS (including Phi-1/1.5/2's LayerNorm -> 'layernorm')."""
+    from ablator.edit.input_gain import (
+        ATTENTION_INPUT_NORM_FORMS,
+        ATTENTION_INPUT_NORMS,
+    )
+
+    non_direct = {k for k, v in ATTENTION_INPUT_NORMS.items() if v is not None}
+    direct = {k for k, v in ATTENTION_INPUT_NORMS.items() if v is None}
+    assert non_direct == set(ATTENTION_INPUT_NORM_FORMS)
+    assert not (direct & set(ATTENTION_INPUT_NORM_FORMS))
+    assert ATTENTION_INPUT_NORM_FORMS["phi"] == "layernorm"
+
+    norm_name, read_from, state = input_norm_name("phi", "model.layers.0", {"model.layers.0.input_layernorm.weight"})
+    assert norm_name == "input_layernorm" and state == "held"
+    entry = classify_input_path_from_names(
+        "phi", "model.layers.0", norm_name, torch.ones(8, dtype=torch.bfloat16), 8, read_from, state
+    )
+    assert entry["reading"] == "centered"
+    assert "subtracts the mean" in entry["read_as"]

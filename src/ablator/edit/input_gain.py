@@ -89,6 +89,8 @@ ATTENTION_INPUT_NORM_FORMS = {
     "gemma3": "rmsnorm", "gemma3_text": "rmsnorm", "gemma4": "rmsnorm", "gemma4_text": "rmsnorm",
     "muse_glimmer": "rmsnorm", "muse_glimmer_text": "rmsnorm",
     "glm4": "rmsnorm", "phi3": "rmsnorm",
+    # Phi-1/1.5/2 put `nn.LayerNorm` in front of attention, which subtracts the mean (issue #1505).
+    "phi": "layernorm",
     # Starcoder2 puts `nn.LayerNorm` in front of its attention, which subtracts the mean (transformers 5.24.1,
     # issue #567).
     "starcoder2": "layernorm",

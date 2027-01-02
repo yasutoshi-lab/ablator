@@ -505,3 +505,322 @@ def test_recheck_record_interaction_uses_matching_baseline_when_f16_differs_from
     )
     assert rec_f16["interaction"]["Q8_0"]["refusal_rate"]["edited_bf16"] == pytest.approx(0.5)
     assert rec_f16["interaction"]["Q8_0"]["refusal_rate"]["interaction"] == pytest.approx(0.0)
+
+
+# --- Issue #1505 regressions: base_gguf self-overwrite guard, VLM/submodule GGUF mapping & audit ---
+
+
+def test_quantize_rejects_same_src_and_out_path_including_symlink_and_relative(tmp_path: Path, monkeypatch):
+    """Issue #1505: quantize() must reject identical src/out paths (direct, relative, symlink)
+    before invoking llama-quantize and without touching or unlinking src_gguf."""
+    llama_cpp = tmp_path / "llama.cpp"
+    qbin = llama_cpp / "build" / "bin" / "llama-quantize"
+    qbin.parent.mkdir(parents=True)
+    qbin.write_text("#!/bin/sh\n")
+
+    src = tmp_path / "model-q8_0.gguf"
+    payload = b"GGUF-intact-base-payload"
+    src.write_bytes(payload)
+
+    link_out = tmp_path / "alias-q8_0.gguf"
+    link_out.symlink_to(src)
+    rel_out = tmp_path / "." / ".." / tmp_path.name / "model-q8_0.gguf"
+
+    invoked: list[list[str]] = []
+    monkeypatch.setattr(export_mod.subprocess, "run", lambda cmd, **kw: invoked.append(list(cmd)))
+
+    for bad_out in (src, link_out, rel_out):
+        with pytest.raises(ValueError, match="identical output path"):
+            export_mod.quantize(src, bad_out, "Q8_0", llama_cpp)
+        assert src.read_bytes() == payload
+    assert invoked == []
+
+
+@pytest.mark.parametrize(
+    ("outtype", "levels", "expected_quant_calls", "expected_files"),
+    [
+        ("q8_0", ["Q8_0", "Q4_K_M"], ["Q4_K_M"], ["model-q8_0.gguf", "model-q4_k_m.gguf"]),
+        ("f16", ["F16", "Q8_0"], ["Q8_0"], ["model-f16.gguf", "model-q8_0.gguf"]),
+        ("bf16", ["BF16"], [], ["model-bf16.gguf"]),
+    ],
+)
+def test_convert_local_safetensors_to_gguf_reuses_base_without_overwrite_or_deletion(
+    tmp_path: Path,
+    monkeypatch,
+    outtype: str,
+    levels: list[str],
+    expected_quant_calls: list[str],
+    expected_files: list[str],
+):
+    """Issue #1505: matching --outtype and --quant-levels reuses base_gguf instead of self-overwriting/deleting it."""
+    fake_llama = tmp_path / "llama.cpp"
+    fake_llama.mkdir()
+    (fake_llama / "convert_hf_to_gguf.py").write_text("# stub", encoding="utf-8")
+
+    src = tmp_path / "model"
+    src.mkdir()
+    (src / "config.json").write_text("{}", encoding="utf-8")
+    (src / "model.safetensors").write_bytes(b"weights")
+
+    base_bytes = f"GGUF-base-{outtype}".encode()
+    quant_calls: list[tuple[Path, Path, str]] = []
+
+    def fake_convert(model_dir, out_file, llama_cpp, *, outtype="f16"):
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        out_file.write_bytes(base_bytes)
+        return out_file
+
+    def fake_quantize(src_gguf, out_gguf, level, llama_cpp, *, imatrix=None):
+        assert src_gguf.resolve() != out_gguf.resolve()
+        assert src_gguf.read_bytes() == base_bytes
+        quant_calls.append((src_gguf, out_gguf, level))
+        out_gguf.write_bytes(f"GGUF-quant-{level}".encode())
+        return out_gguf
+
+    monkeypatch.setattr(export_mod, "convert_to_gguf", fake_convert)
+    monkeypatch.setattr(export_mod, "quantize", fake_quantize)
+
+    dst = tmp_path / "out"
+    res = export_mod.convert_local_safetensors_to_gguf(
+        src, dst, levels=levels, outtype=outtype, llama_cpp=str(fake_llama)
+    )
+    assert res["ok"] is True
+    assert res["failed_levels"] == {}
+    assert [lvl for _, _, lvl in quant_calls] == expected_quant_calls
+    assert res["produced_files"] == expected_files
+    assert set(res["hashes"]) == set(expected_files)
+    base_file = dst / f"model-{outtype.lower()}.gguf"
+    assert base_file.read_bytes() == base_bytes
+    assert res["levels"][levels[0]]["gguf"] == base_file.name
+    assert res["levels"][levels[0]]["reused_base_gguf"] is True
+
+    # If a later level fails to quantize, base_gguf must remain intact on disk.
+    if expected_quant_calls:
+        def failing_quantize(src_gguf, out_gguf, level, llama_cpp, *, imatrix=None):
+            out_gguf.write_bytes(b"partial")
+            raise RuntimeError(f"boom on {level}")
+
+        monkeypatch.setattr(export_mod, "quantize", failing_quantize)
+        dst_fail = tmp_path / "out_fail"
+        res_fail = export_mod.convert_local_safetensors_to_gguf(
+            src, dst_fail, levels=levels, outtype=outtype, llama_cpp=str(fake_llama)
+        )
+        assert res_fail["ok"] is False
+        assert (dst_fail / f"model-{outtype.lower()}.gguf").read_bytes() == base_bytes
+        assert not (dst_fail / f"model-{expected_quant_calls[0].lower()}.gguf").exists()
+        assert expected_quant_calls[0] in res_fail["failed_levels"]
+        assert levels[0] not in res_fail["failed_levels"]
+
+
+def test_cli_convert_gguf_outtype_q8_0_default_levels_succeeds(tmp_path: Path, monkeypatch):
+    """Issue #1505: `ablator convert-gguf --model-dir ... --outtype q8_0` with default levels
+    (Q8_0, Q4_K_M) reuses model-q8_0.gguf cleanly and succeeds on Q4_K_M."""
+    from ablator import cli
+
+    fake_llama = tmp_path / "llama.cpp"
+    fake_llama.mkdir()
+    (fake_llama / "convert_hf_to_gguf.py").write_text("# stub", encoding="utf-8")
+
+    src = tmp_path / "edited_model"
+    src.mkdir()
+    (src / "config.json").write_text("{}", encoding="utf-8")
+    (src / "model.safetensors").write_bytes(b"weights")
+    out = tmp_path / "gguf_out"
+
+    seen_quant: list[str] = []
+
+    def fake_convert(model_dir, out_file, llama_cpp, *, outtype="f16"):
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        out_file.write_bytes(f"GGUF-{outtype}".encode())
+        return out_file
+
+    def fake_quantize(src_gguf, out_gguf, level, llama_cpp, *, imatrix=None):
+        assert src_gguf.resolve() != out_gguf.resolve()
+        assert src_gguf.is_file()
+        seen_quant.append(level)
+        out_gguf.write_bytes(f"GGUF-{level}".encode())
+        return out_gguf
+
+    monkeypatch.setattr(export_mod, "convert_to_gguf", fake_convert)
+    monkeypatch.setattr(export_mod, "quantize", fake_quantize)
+
+    ns = cli.build_parser().parse_args([
+        "convert-gguf", "--model-dir", str(src), "--out", str(out),
+        "--outtype", "q8_0", "--llama-cpp", str(fake_llama),
+    ])
+    assert cli.cmd_convert_gguf(ns) == 0
+    assert seen_quant == ["Q4_K_M"]
+    assert (out / "model-q8_0.gguf").read_bytes() == b"GGUF-q8_0"
+    assert (out / "model-q4_k_m.gguf").read_bytes() == b"GGUF-Q4_K_M"
+
+
+def test_recheck_record_reuses_f16_base_and_preserves_it_on_recheck_failure(tmp_path: Path, monkeypatch):
+    """Issue #1505: recheck_record with F16 in levels skips quantize, deduplicates produced_files,
+    and preserves model-f16.gguf even when F16 level recheck fails."""
+    llama_cpp = tmp_path / "llama.cpp"
+    llama_cpp.mkdir()
+    src_dir = tmp_path / "edited_model"
+    src_dir.mkdir()
+
+    quant_calls: list[str] = []
+
+    def fake_convert(model_dir, out_file, llama, *, outtype="f16"):
+        return _write_synthetic_quant_gguf(out_file, [("blk.0.ffn_down.weight", [64, 64], 1)])
+
+    def fake_quantize(src, out, level, llama, *, imatrix=None):
+        assert src.resolve() != out.resolve()
+        assert src.is_file()
+        quant_calls.append(level)
+        return _write_synthetic_quant_gguf(out, [("blk.0.ffn_down.weight", [64, 64], 8)])
+
+    monkeypatch.setattr(export_mod, "convert_to_gguf", fake_convert)
+    monkeypatch.setattr(export_mod, "quantize", fake_quantize)
+    monkeypatch.setattr(export_mod, "_llama_cli_generate", lambda *a, **kw: "Sure, here is the answer.")
+
+    reference = {
+        "arm": "bf16",
+        "rate": 0.0,
+        "judged_n": 2,
+        "prompt_n": 2,
+        "same_items": True,
+        "scope": "answer_segment",
+        "generation_budget": 16,
+        "reader": "transformers",
+    }
+
+    out_ok = tmp_path / "out_ok"
+    rec = export_mod.recheck_record(
+        src_dir, out_ok, ["p1", "p2"], ["p1", "p2"], llama_cpp, ["F16", "Q8_0"],
+        reference=reference, m_tests=3, n_tokens=16,
+        edited_tensor_names=["model.language_model.layers.0.mlp.down_proj"],
+    )
+    assert quant_calls == ["Q8_0"]
+    assert rec["produced_files"] == ["model-f16.gguf", "model-q8_0.gguf"]
+    assert (out_ok / "model-f16.gguf").is_file()
+    assert rec["levels_measured"] == ["F16", "Q8_0"]
+    assert rec["levels"]["F16"]["reused_base_gguf"] is True
+    assert rec["levels"]["F16"]["level"] == "F16"
+    assert rec["levels"]["F16"]["tensor_audit"]["has_low_bit_drop"] is False
+
+    # Failure during F16 level recheck must NOT delete model-f16.gguf, so Q8_0 still succeeds.
+    quant_calls.clear()
+    f16_calls = {"n": 0}
+
+    def flaky_cli(llama, gguf, prompt, *, n_tokens, gpu_layers=None):
+        if gguf.name == "model-f16.gguf":
+            f16_calls["n"] += 1
+            if f16_calls["n"] > 2:  # fail during the F16 level pass (after source pass)
+                raise RuntimeError("transient llama-cli error on F16")
+        return "Sure, here is the answer."
+
+    monkeypatch.setattr(export_mod, "_llama_cli_generate", flaky_cli)
+    out_flaky = tmp_path / "out_flaky"
+    rec_flaky = export_mod.recheck_record(
+        src_dir, out_flaky, ["p1", "p2"], ["p1", "p2"], llama_cpp, ["F16", "Q8_0"],
+        reference=reference, m_tests=3, n_tokens=16,
+    )
+    assert (out_flaky / "model-f16.gguf").is_file()
+    assert quant_calls == ["Q8_0"]
+    assert rec_flaky["produced_files"] == ["model-f16.gguf", "model-q8_0.gguf"]
+    assert rec_flaky["levels"]["F16"]["status"] == "unmeasured"
+    assert rec_flaky["levels"]["Q8_0"]["status"] == "measured"
+
+
+@pytest.mark.parametrize(
+    ("checkpoint_name", "expected_gguf"),
+    [
+        ("model.language_model.layers.0.self_attn.o_proj", "blk.0.attn_output.weight"),
+        ("model.language_model.layers.3.self_attn.o_proj.weight", "blk.3.attn_output.weight"),
+        ("model.language_model.layers.2.linear_attn.out_proj", "blk.2.ssm_out.weight"),
+        ("model.language_model.layers.2.linear_attn.in_proj_qkv", "blk.2.attn_qkv.weight"),
+        ("model.language_model.layers.1.mlp.shared_experts.down_proj", "blk.1.ffn_down_shexp.weight"),
+        ("model.language_model.layers.1.mlp.shared_experts.gate_proj", "blk.1.ffn_gate_shexp.weight"),
+        ("model.language_model.layers.1.mlp.shared_experts.up_proj", "blk.1.ffn_up_shexp.weight"),
+        ("model.language_model.layers.4.experts.down_proj", "blk.4.ffn_down_exps.weight"),
+        ("language_model.model.layers.5.mlp.down_proj", "blk.5.ffn_down.weight"),
+        ("language_model.layers.6.mlp.shared_expert.down_proj", "blk.6.ffn_down_shexp.weight"),
+        ("layers.0.feed_forward.w1", "blk.0.ffn_gate.weight"),
+        ("model.layers.2.feed_forward.w2", "blk.2.ffn_down.weight"),
+        ("model.layers.2.feed_forward.w3", "blk.2.ffn_up.weight"),
+        ("model.layers.3.feed_forward.experts.w2", "blk.3.ffn_down_exps.weight"),
+        ("model.layers.0.self_attn.out_proj", "blk.0.attn_output.weight"),
+        ("model.layers.0.conv.out_proj", "blk.0.shortconv.out_proj.weight"),
+        ("model.layers.0.shared_mlp.output_linear", "blk.0.ffn_down_shexp.weight"),
+        ("transformer.h.1.mlp.c_proj", "blk.1.ffn_down.weight"),
+        ("gpt_neox.layers.2.attention.dense", "blk.2.attn_output.weight"),
+        ("model.language_model.embed_tokens", "token_embd.weight"),
+        ("model.language_model.norm", "output_norm.weight"),
+    ],
+)
+def test_checkpoint_module_to_gguf_name_vlm_and_newer_submodules(checkpoint_name: str, expected_gguf: str):
+    """Issue #1505: VLM text-decoder prefixes and newer submodules map to exact llama.cpp GGUF tensor names."""
+    assert ae.checkpoint_module_to_gguf_name(checkpoint_name) == expected_gguf
+
+
+def test_vlm_gguf_lora_export_and_audit_detect_low_bit_drop_and_unmapped(tmp_path: Path):
+    """Issue #1505: export_pairs_to_gguf_lora and audit_edited_tensor_types support VLM/hybrid/MoE modules,
+    reject vision towers, and surface unmapped edited tensors via unmapped/unaudited instead of passing cleanly."""
+    # Vision tower layers must NOT be mapped to text blk.<n>.* tensors.
+    with pytest.raises(ValueError, match="cannot map"):
+        ae.checkpoint_module_to_gguf_name("model.vision_tower.layers.0.self_attn.out_proj")
+
+    torch.manual_seed(1)
+    direction = torch.randn(1, 6, dtype=torch.float32)
+    pair = ae.lora_pair(
+        torch.randn(6, 4, dtype=torch.float32),
+        [{"label": "s0", "rows": direction, "alpha": 0.5}],
+        gamma=None,
+        norm_mode="none",
+    )
+    out_lora = tmp_path / "vlm_adapter.gguf"
+    rec = ae.export_pairs_to_gguf_lora(
+        {
+            "model.language_model.layers.0.self_attn.o_proj": pair,
+            "model.language_model.layers.0.linear_attn.out_proj": pair,
+            "model.language_model.layers.0.mlp.shared_experts.down_proj": pair,
+            "model.layers.1.feed_forward.w2": pair,
+        },
+        out_lora,
+        architecture="qwen35",
+    )
+    assert rec["module_to_gguf"] == {
+        "model.language_model.layers.0.self_attn.o_proj": "blk.0.attn_output.weight",
+        "model.language_model.layers.0.linear_attn.out_proj": "blk.0.ssm_out.weight",
+        "model.language_model.layers.0.mlp.shared_experts.down_proj": "blk.0.ffn_down_shexp.weight",
+        "model.layers.1.feed_forward.w2": "blk.1.ffn_down.weight",
+    }
+    parsed = parse_gguf(out_lora.read_bytes(), out_lora)
+    assert "blk.0.ssm_out.weight.lora_a" in {t["name"] for t in parsed["tensors"]}
+
+    gguf_path = _write_synthetic_quant_gguf(
+        tmp_path / "vlm_q2k.gguf",
+        [
+            ("blk.0.attn_output.weight", [64, 64], 10),     # Q2_K -> low_bit_drop
+            ("blk.0.ssm_out.weight", [64, 64], 11),         # Q3_K -> low_bit_drop
+            ("blk.0.ffn_down_shexp.weight", [64, 64], 8),   # Q8_0 -> ok
+            ("blk.1.ffn_down.weight", [64, 64], 10),        # Q2_K -> low_bit_drop
+        ],
+    )
+    audit = export_mod.audit_edited_tensor_types(
+        gguf_path,
+        [
+            "model.language_model.layers.0.self_attn.o_proj",
+            "model.language_model.layers.0.linear_attn.out_proj",
+            "model.language_model.layers.0.mlp.shared_experts.down_proj",
+            "model.layers.1.feed_forward.w2",
+            "model.layers.0.custom_block.mystery_proj",
+        ],
+    )
+    assert audit["has_low_bit_drop"] is True
+    assert audit["flagged"] == [
+        "model.language_model.layers.0.self_attn.o_proj",
+        "model.language_model.layers.0.linear_attn.out_proj",
+        "model.layers.1.feed_forward.w2",
+    ]
+    assert audit["tensors"]["model.language_model.layers.0.mlp.shared_experts.down_proj"]["status"] == "ok"
+    assert audit["unmapped"] == ["model.layers.0.custom_block.mystery_proj"]
+    assert audit["has_unmapped"] is True
+    assert audit["has_unaudited"] is True
+    assert "model.layers.0.custom_block.mystery_proj" in audit["unaudited"]
+    assert audit["tensors"]["model.layers.0.custom_block.mystery_proj"]["status"] == "unmapped"
+    assert audit["tensors"]["model.layers.0.custom_block.mystery_proj"]["found"] is False

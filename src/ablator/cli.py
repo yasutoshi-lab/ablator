@@ -23269,7 +23269,7 @@ def _cmd_export_impl(args: argparse.Namespace) -> int:
                 p = gguf_dir / name
                 if p.is_file() and not p.is_symlink() and p.stat().st_size > 0:
                     gguf_hashes[name] = publish.hash_file(p)
-        expected_files = ["model-f16.gguf", *(f"model-{lvl.lower()}.gguf" for lvl in levels)]
+        expected_files = list(dict.fromkeys(["model-f16.gguf", *(f"model-{lvl.lower()}.gguf" for lvl in levels)]))
         conversion_ok = (
             all(name in gguf_hashes for name in expected_files)
             and not results.get("failed_levels")
@@ -23474,7 +23474,7 @@ def cmd_convert_gguf(args: argparse.Namespace) -> int:
             )
             print(f"ERROR: {exc}", file=sys.stderr)
             return 1
-        expected_files = ["model-f16.gguf", *(f"model-{lvl.lower()}.gguf" for lvl in levels)]
+        expected_files = list(dict.fromkeys(["model-f16.gguf", *(f"model-{lvl.lower()}.gguf" for lvl in levels)]))
     else:
         reason = (
             "recheck skipped (--skip-recheck)"
@@ -23516,7 +23516,7 @@ def cmd_convert_gguf(args: argparse.Namespace) -> int:
         if is_default_gguf_dir:
             with open(gguf_dir / "gguf_recheck.json", "w", encoding="utf-8") as f:
                 json.dump(results, f, ensure_ascii=False, indent=2)
-        expected_files = [f"model-{outtype.lower()}.gguf", *(f"model-{lvl.lower()}.gguf" for lvl in levels)]
+        expected_files = list(dict.fromkeys([f"model-{outtype.lower()}.gguf", *(f"model-{lvl.lower()}.gguf" for lvl in levels)]))
 
     produced_names = [
         Path(str(name)).name

@@ -678,10 +678,11 @@ def test_the_shard_path_refuses_a_record_that_puts_a_strength_on_the_input_side(
     direction = torch.arange(1, 5, dtype=torch.float32)
     attn, mlp = {0: 1.0, 1: 0.0}, {0: 0.0, 1: 0.0}
 
-    # A family the table does not name: the path cannot read which formula the run ran.
+    # A family the table does not name: under `auto` mode the path cannot read which formula the run ran.
     out = tmp_path / "sharded"
     info = export_by_shard(base, out, direction, attn, mlp, "none", "not_a_family_in_the_table",
-                           edit_targets="out+qkv", input_alphas={0: 0.5, 1: 0.0})
+                           edit_targets="out+qkv", input_alphas={0: 0.5, 1: 0.0},
+                           input_gain_block={"mode": "auto", "per_module": {}}, input_gain_rule=INPUT_GAIN_RULE)
     assert not info["streamed"] and "input side" in info["reason"]
     # A refusal writes nothing, so no directory is left behind.
     assert not out.exists()
@@ -861,6 +862,8 @@ def test_a_stage_that_put_a_strength_on_the_input_side_is_not_streamed(tmp_path)
     """
     import torch
 
+    from ablator.edit.input_gain import INPUT_GAIN_RULE
+
     base = tmp_path / "base"
     small_saved_model(base)
     direction = torch.arange(1, 5, dtype=torch.float32)
@@ -869,7 +872,8 @@ def test_a_stage_that_put_a_strength_on_the_input_side_is_not_streamed(tmp_path)
               (rows, {0: 0.0, 1: 0.0}, {0: 1.0, 1: 0.0}, {0: 0.0, 1: 0.0})]
     out = tmp_path / "sharded"
     info = export_by_shard(base, out, direction, {}, {}, "none", "not_a_family_in_the_table", stages=stages,
-                           edit_targets="out+qkv")
+                           edit_targets="out+qkv",
+                           input_gain_block={"mode": "auto", "per_module": {}}, input_gain_rule=INPUT_GAIN_RULE)
     assert not info["streamed"] and "input side" in info["reason"]
     assert not out.exists()
 
@@ -974,3 +978,73 @@ def test_the_shard_path_puts_back_the_transplant_tensors_from_the_run_file(tmp_p
     event = manifest_mod.load(other)["events"][-1]
     assert event["status"] == "refused" and "not in the run dir" in event["details"]["transplant_not_read"][0]["named_as"]
     assert not (other / "artifacts").exists()
+
+
+def test_shard_export_ignore_mode_allows_unlisted_families_and_normalizes_postnorm_casing(tmp_path):
+    """Issue #1505: export_by_shard resolves input_gain_mode before checking ATTENTION_INPUT_NORMS so
+    `ignore` and legacy records succeed on unlisted families (deepseek_v3, lfm2, qwen4_moe), while
+    `auto` still refuses them; POSTNORM_ARCHS checks normalize model_type casing."""
+    from ablator.edit.input_gain import INPUT_GAIN_RULE
+    from ablator.edit.weights import project_out_columns
+
+    base = tmp_path / "base"
+    small_saved_model(base)
+    direction = torch.arange(1, 5, dtype=torch.float32)
+    row = direction / direction.norm()
+    orig_q = load_file(base / "model.safetensors")["model.layers.0.self_attn.q_proj.weight"].to(torch.float32)
+    expected_q = project_out_columns(orig_q, row, 0.5).to(torch.bfloat16)
+
+    for family in ("deepseek_v3", "lfm2", "qwen4_moe"):
+        # Explicit ignore mode succeeds on families absent from ATTENTION_INPUT_NORMS.
+        out_ign = tmp_path / f"{family}-ignore"
+        info_ign = export_by_shard(
+            base, out_ign, direction, {0: 1.0, 1: 0.0}, {0: 0.0, 1: 0.0}, "none", family,
+            edit_targets="out+qkv", input_alphas={0: 0.5, 1: 0.0},
+            input_gain_block={"mode": "ignore", "per_module": {}}, input_gain_rule=INPUT_GAIN_RULE,
+        )
+        assert info_ign["streamed"] is True, info_ign
+        assert info_ign["input_gain_mode"] == "ignore"
+        wrote_q = load_file(out_ign / "model.safetensors")["model.layers.0.self_attn.q_proj.weight"]
+        assert torch.equal(wrote_q, expected_q)
+
+        # Legacy records without input_gain_rule also resolve to ignore and succeed.
+        out_leg = tmp_path / f"{family}-legacy"
+        info_leg = export_by_shard(
+            base, out_leg, direction, {0: 1.0, 1: 0.0}, {0: 0.0, 1: 0.0}, "none", family,
+            edit_targets="out+qkv", input_alphas={0: 0.5, 1: 0.0},
+        )
+        assert info_leg["streamed"] is True, info_leg
+        assert info_leg["input_gain_mode"] == "ignore"
+
+        # Auto mode still refuses unlisted families without writing to disk.
+        out_auto = tmp_path / f"{family}-auto"
+        info_auto = export_by_shard(
+            base, out_auto, direction, {0: 1.0, 1: 0.0}, {0: 0.0, 1: 0.0}, "none", family,
+            edit_targets="out+qkv", input_alphas={0: 0.5, 1: 0.0},
+            input_gain_block={"mode": "auto", "per_module": {}}, input_gain_rule=INPUT_GAIN_RULE,
+        )
+        assert info_auto["streamed"] is False and "input side" in info_auto["reason"]
+        assert not out_auto.exists()
+
+    # Uppercase/mixed-case model_type must still match POSTNORM_ARCHS (and fallback to config.json when empty).
+    pn_base = tmp_path / "postnorm_base"
+    pn_base.mkdir()
+    save_file(
+        {
+            "model.layers.0.mlp.down_proj.weight": torch.arange(4, dtype=torch.bfloat16).reshape(2, 2),
+            "model.layers.0.post_feedforward_layernorm.weight": torch.full((2,), 2.0, dtype=torch.bfloat16),
+        },
+        pn_base / "model.safetensors",
+    )
+    write_artifact(pn_base, {"config.json": '{"model_type": "Gemma2", "num_hidden_layers": 1}'})
+
+    for passed_type, tag in (("GEMMA2", "upper"), ("Gemma2", "mixed"), ("", "from-cfg")):
+        out_pn = tmp_path / f"pn-{tag}"
+        info_pn = export_by_shard(
+            pn_base, out_pn, torch.tensor([1.0, 0.0], dtype=torch.float32),
+            {0: 0.0}, {0: 1.0}, "none", passed_type,
+        )
+        assert info_pn["streamed"] is True, info_pn
+        assert info_pn["post_norm_correction"] is True
+        assert info_pn["model_type"] == "gemma2"
+        assert "model.layers.0.post_feedforward_layernorm.weight" in info_pn["gains_held_across_shards"]
