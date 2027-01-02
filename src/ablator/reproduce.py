@@ -12,6 +12,7 @@ read twice.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -329,8 +330,15 @@ def _plain(value: Any) -> Any:
 
 
 # Flags that carry a URL a call can write credentials into. The record keeps the scheme, host, port and path, and
-# leaves out `user:password@`, the query and the fragment, where a key would sit (issue #969, #1259).
-URL_FLAGS = frozenset({"generation_server", "trial_generation_server", "endpoint", "judge_api_url"})
+# leaves out `user:password@`, the query and the fragment, where a key would sit (issue #969, #1259, #1504).
+URL_FLAGS = frozenset({
+    "generation_server",
+    "trial_generation_server",
+    "endpoint",
+    "judge_api_url",
+    "bfcl_base_endpoint",
+    "bfcl_endpoint",
+})
 
 
 def without_credentials(url: Any) -> Any:
@@ -343,10 +351,156 @@ def without_credentials(url: Any) -> Any:
     return urlunsplit((parts.scheme, parts.netloc.rsplit("@", 1)[-1], parts.path, "", ""))
 
 
+def _sanitize_bfcl_endpoints_flag(value: Any) -> Any:
+    """Strip credentials from every URL inside a `--bfcl-endpoints` JSON or `cand=url,...` string."""
+    if not isinstance(value, str) or not value.strip():
+        return value
+    text = value.strip()
+    if text.startswith(("{", "[")):
+        from .api_provider import _REDACTED_PLACEHOLDER_RE, sanitize_judge_record
+
+        if _REDACTED_PLACEHOLDER_RE.fullmatch(text):
+            return value
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                return json.dumps(
+                    {
+                        str(k): (without_credentials(v) if isinstance(v, str) else sanitize_judge_record(v))
+                        for k, v in parsed.items()
+                    },
+                    ensure_ascii=False,
+                    sort_keys=True,
+                )
+        except (ValueError, RecursionError):
+            return "[REDACTED]"
+        return "[REDACTED]"
+    cleaned: list[str] = []
+    for item in text.split(","):
+        part = item.strip()
+        if "=" in part:
+            k, v = part.split("=", 1)
+            cleaned.append(f"{k.strip()}={without_credentials(v.strip())}")
+        elif part:
+            cleaned.append(str(without_credentials(part)))
+    return ",".join(cleaned)
+
+
+def _sanitize_judge_flag(value: Any) -> Any:
+    """Mask secrets in a JSON `--judge` flag value before recording in `call_flags`."""
+    if not isinstance(value, str):
+        return value
+    stripped = value.strip()
+    if not stripped.startswith(("{", "[")):
+        return value
+    from .api_provider import (
+        _REDACTED_PLACEHOLDER_RE,
+        extract_secret_values_from_judge,
+        sanitize_judge_record,
+    )
+
+    if _REDACTED_PLACEHOLDER_RE.fullmatch(stripped):
+        return value
+    try:
+        parsed = json.loads(stripped)
+        if isinstance(parsed, (dict, list)):
+            extra_secrets = extract_secret_values_from_judge(parsed)
+            return json.dumps(
+                sanitize_judge_record(parsed, extra_secrets=extra_secrets),
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+    except (ValueError, RecursionError):
+        return "[REDACTED]"
+    return "[REDACTED]"
+
+
+def _sanitize_agent_kwarg_flag(value: Any) -> Any:
+    """Mask secret values and URL credentials in `--agent-kwarg` entries before recording in `call_flags` (#1504)."""
+    if not value:
+        return value
+    from .api_provider import extract_secret_values_from_judge, sanitize_judge_record, sanitize_secret_text
+
+    items = [value] if isinstance(value, str) else list(value) if isinstance(value, (list, tuple)) else None
+    if items is None:
+        return value
+    parsed_entries: list[Any] = []
+    raw_entries: list[Any] = []
+    for item in items:
+        if not isinstance(item, str):
+            continue
+        key, sep, raw_val = item.partition("=")
+        if sep and key.strip():
+            raw_entries.append({key: raw_val})
+            stripped = raw_val.strip()
+            if stripped.startswith(("{", "[")):
+                try:
+                    parsed_entries.append({key: json.loads(stripped)})
+                except (ValueError, RecursionError):
+                    parsed_entries.append({key: raw_val})
+            else:
+                parsed_entries.append({key: raw_val})
+        else:
+            raw_entries.append(item)
+    extra_secrets = list(dict.fromkeys([
+        *extract_secret_values_from_judge(raw_entries),
+        *extract_secret_values_from_judge(parsed_entries),
+    ]))
+    cleaned: list[Any] = []
+    for item in items:
+        if not isinstance(item, str):
+            cleaned.append(item)
+            continue
+        key, sep, raw_val = item.partition("=")
+        if not sep or not key.strip():
+            cleaned.append(sanitize_judge_record(item, extra_secrets=extra_secrets))
+            continue
+        safe_key = sanitize_secret_text(key, extra_secrets=extra_secrets)
+        stripped = raw_val.strip()
+        parsed_val: Any = None
+        if stripped.startswith(("{", "[")):
+            try:
+                parsed_val = json.loads(stripped)
+            except (ValueError, RecursionError):
+                parsed_val = None
+        if isinstance(parsed_val, (dict, list)):
+            try:
+                sanitized_parsed = next(
+                    iter(sanitize_judge_record({key: parsed_val}, extra_secrets=extra_secrets).values())
+                )
+                if sanitized_parsed == parsed_val:
+                    out_val = raw_val
+                elif isinstance(sanitized_parsed, (dict, list)):
+                    out_val = json.dumps(sanitized_parsed, ensure_ascii=False, sort_keys=True)
+                else:
+                    out_val = str(sanitized_parsed)
+            except RecursionError:
+                out_val = "[REDACTED]"
+        else:
+            sanitized_val = next(
+                iter(sanitize_judge_record({key: raw_val}, extra_secrets=extra_secrets).values())
+            )
+            out_val = str(sanitized_val)
+        cleaned.append(f"{safe_key}={out_val}")
+    return cleaned[0] if isinstance(value, str) else cleaned
+
+
+def _sanitize_flag_value(name: str, value: Any) -> Any:
+    if name in URL_FLAGS:
+        return without_credentials(value)
+    if name == "bfcl_endpoints":
+        return _sanitize_bfcl_endpoints_flag(value)
+    if name == "judge":
+        return _sanitize_judge_flag(value)
+    if name == "agent_kwarg":
+        return _sanitize_agent_kwarg_flag(value)
+    return value
+
+
 def call_flags(args: Any) -> dict[str, Any]:
     """The flags this call parsed, as a reproduction reads them back (issue #473). A URL is kept without the
     credentials a call can write into it (issue #969)."""
-    return {name: _plain(without_credentials(value) if name in URL_FLAGS else value)
+    return {name: _plain(_sanitize_flag_value(name, value))
             for name, value in sorted(vars(args).items())
             if name not in NOT_CONDITIONS and not callable(value)}
 

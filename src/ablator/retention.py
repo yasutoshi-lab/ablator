@@ -579,8 +579,16 @@ def recorded_measurements_missing(run_dir: Path) -> list[str]:
     # The edit's transplant tensors are read back by every reconstruction, so a record that names the file and a run
     # dir that no longer holds it can no longer be read back (issue #469).
     tensors_file = ((manifest.get("edit") or {}).get("transplant_arm") or {}).get("tensors_file")
-    if tensors_file and not (run_dir / tensors_file).exists():
-        missing.append(f"{tensors_file} recorded by the edit")
+    if tensors_file:
+        from .edit.checkpoints import resolve_contained_path
+
+        try:
+            tensors_path = resolve_contained_path(run_dir, tensors_file, label="transplant_arm.tensors_file")
+        except ValueError:
+            missing.append(f"{tensors_file} recorded by the edit")
+        else:
+            if not tensors_path.is_file():
+                missing.append(f"{tensors_file} recorded by the edit")
     return missing
 
 

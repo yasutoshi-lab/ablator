@@ -146,7 +146,88 @@ _FLOATING_ALIAS_RE = re.compile(r"(?:-latest|-preview)$", re.IGNORECASE)
 # Secret-token pattern complementing hub_card.SECRET_TOKEN (catches sk-ant-... and sk-proj-... too).
 _SECRET_VALUE_RE = re.compile(
     r"(?:sk-ant-[A-Za-z0-9_-]{12,}|sk-proj-[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{16,}|"
-    r"hf_[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,})"
+    r"hf_[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})"
+)
+_HTTP_URL_CREDENTIALS_RE = re.compile(r"(\bhttps?://)[^\s/@\"'<>]+@", re.IGNORECASE)
+_ACRONYM_BOUNDARY_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
+_CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
+_URL_QUERY_SECRET_TOKENS: frozenset[str] = frozenset({
+    "key",
+    "apikey",
+    "accesskey",
+    "privatekey",
+    "secretkey",
+    "token",
+    "apitoken",
+    "authtoken",
+    "accesstoken",
+    "bearertoken",
+    "refreshtoken",
+    "sessiontoken",
+    "idtoken",
+    "sastoken",
+    "secret",
+    "apisecret",
+    "clientsecret",
+    "appsecret",
+    "pass",
+    "passcode",
+    "passphrase",
+    "passwd",
+    "password",
+    "pwd",
+    "auth",
+    "authorization",
+    "bearer",
+    "sig",
+    "signature",
+    "credential",
+    "credentials",
+    "jwt",
+    "session",
+    "sessionid",
+    "cookie",
+})
+_URL_QUERY_PAIR_RE = re.compile(r"([?&])([^=&\s#\"'<>]+)=([^&\s#\"'<>]+)")
+_URL_FRAGMENT_RE = re.compile(r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s\"'<>`#]+)#([^\s\"'<>`]*)")
+_REDACTED_PLACEHOLDER_RE = re.compile(r"\[REDACTED(?:_[A-Z0-9_]+)?\]")
+_BEARER_TOKEN_RE = re.compile(r"\b(Bearer\s+)[A-Za-z0-9._~+/-]{8,}=*", re.IGNORECASE)
+_FULL_URL_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://\S+$")
+_EMBEDDED_URL_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s\"'<>`]+")
+_MALFORMED_JSON_CONTAINER_START_RE = re.compile(r"^(?:\{|\[\s*[\[{])")
+_MALFORMED_JSON_KEY_RE = re.compile(
+    r"""(?:["']([A-Za-z0-9_.-]+)["']|(?:(?<=[{,])\s*)([A-Za-z0-9_.-]+))\s*:"""
+)
+_MALFORMED_JSON_KV_RE = re.compile(
+    r"""(?:["']([A-Za-z0-9_.-]+)["']|(?:(?<=[{,])\s*)([A-Za-z0-9_.-]+))\s*:\s*"""
+    r"""(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|["']([^"'\\,\}\]\r\n]+)$|([^\s"'\{\}\[\],]+))"""
+)
+_MALFORMED_JSON_HEADERS_BLOCK_RE = re.compile(
+    r"""(?:["']([A-Za-z0-9_.-]+)["']|(?:(?<=[{,])\s*)([A-Za-z0-9_.-]+))\s*:\s*\{([^{}]*)"""
+)
+_MALFORMED_JSON_QUOTED_STR_RE = re.compile(
+    r"""(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|["']([^"'\\,\}\]\r\n]+)$)"""
+)
+_MALFORMED_JSON_LITERAL_VALUES: frozenset[str] = frozenset({"null", "true", "false", "none"})
+_HEADERS_KEY_RE = re.compile(r"(?:^|[_-])headers?$", re.IGNORECASE)
+_USERNAME_KEY_RE = re.compile(
+    r"^(?:(?:api|access|auth|client|db|proxy|basic|http|https|judge|service)[_-]?)?"
+    r"(?:user(?:[_-]?name)?|login|account)$",
+    re.IGNORECASE,
+)
+_JUDGE_SECRET_KEY_RE = re.compile(
+    r"(?:^key$|api[_-]?key|apikey|secret|passw(?:or)?d|pass(?:phrase|code)|"
+    r"(?:^|[_-])pass[_-](?:word|phrase|code)|"
+    r"(?:^|[_-])pwd(?:$|[_-])|(?:^|[_-])pass$|"
+    r"^(?:auth|api|db|user|proxy|judge|client|basic|http|https|smtp|redis|mongo|pg|sql)(?:pwd|pass)$|"
+    r"credential|access[_-]?key|private[_-]?key|"
+    r"authorization|cookie|bearer|(?:^|[_-])auth(?:$|[_-]))|"
+    r"(?:(?:^|[_-])token$|^(?:auth|access|api|bearer|refresh|session|id|hf|github|judge)token$)",
+    re.IGNORECASE,
+)
+_SAFE_TOKEN_KEY_RE = re.compile(
+    r"^(?:(?:pad|eos|bos|unk|sep|cls|mask)[_-]token|token[_-]?type)$",
+    re.IGNORECASE,
 )
 
 # API infrastructure failure classifiers (distinct from model task errors).
@@ -325,27 +406,200 @@ def _iter_strings(obj: Any, path: str = "$") -> list[tuple[str, str]]:
     return found
 
 
+def _split_camel_case(text: str) -> str:
+    """Insert underscores at camelCase and acronym boundaries for key-name classification."""
+    return _CAMEL_BOUNDARY_RE.sub(r"\1_\2", _ACRONYM_BOUNDARY_RE.sub(r"\1_\2", text))
+
+
+def _is_headers_key(key: str) -> bool:
+    """Return True when a config key name represents HTTP headers."""
+    raw = str(key or "").strip()
+    if not raw:
+        return False
+    return bool(_HEADERS_KEY_RE.search(raw) or _HEADERS_KEY_RE.search(_split_camel_case(raw)))
+
+
+def _is_username_key(key: str) -> bool:
+    """Return True when a config key name represents a credential username/login/account field."""
+    raw = str(key or "").strip()
+    if not raw:
+        return False
+    return bool(_USERNAME_KEY_RE.match(raw) or _USERNAME_KEY_RE.match(_split_camel_case(raw)))
+
+
+def _is_judge_secret_key(key: str) -> bool:
+    """Return True when a judge/harness config key name indicates a credential or secret value."""
+    raw = str(key or "").strip()
+    if not raw:
+        return False
+    split_camel = _split_camel_case(raw)
+    if _SAFE_TOKEN_KEY_RE.match(raw) or _SAFE_TOKEN_KEY_RE.match(split_camel):
+        return False
+    return bool(_JUDGE_SECRET_KEY_RE.search(raw) or _JUDGE_SECRET_KEY_RE.search(split_camel))
+
+
+def _is_secret_url_query_key(key: str) -> bool:
+    """Return True when a URL query parameter name indicates a credential or secret value."""
+    from urllib.parse import unquote_plus
+
+    raw = unquote_plus(str(key or "")).strip()
+    if not raw:
+        return False
+    split_camel = _split_camel_case(raw).lower()
+    if _SAFE_TOKEN_KEY_RE.match(raw) or _SAFE_TOKEN_KEY_RE.match(split_camel):
+        return False
+    tokens = [tok for tok in re.split(r"[^a-z0-9]+", split_camel) if tok]
+    return any(tok in _URL_QUERY_SECRET_TOKENS for tok in tokens)
+
+
+_SHORT_SECRET_STOPWORDS: frozenset[str] = frozenset({
+    "a", "an", "as", "at", "be", "by", "do", "go", "he", "hi", "if", "in",
+    "is", "it", "me", "my", "no", "of", "ok", "on", "or", "so", "to", "up",
+    "us", "we",
+    "the", "and", "for", "not", "are", "was", "has", "had", "can", "may",
+    "but", "all", "any", "use", "get", "set", "out", "off", "via", "per",
+    "from", "with", "that", "this", "must", "will", "have", "been", "were",
+    "does", "only", "into", "over", "when", "none", "null", "true", "false",
+    "error", "failed", "invalid", "missing", "empty", "found", "valid",
+    "denied", "rejected", "expired", "unknown",
+})
+_CONTEXT_ONLY_SHORT_SECRETS: frozenset[str] = _SHORT_SECRET_STOPWORDS | frozenset({
+    "http", "https", "json", "yaml", "pass", "base", "run", "test", "key",
+    "token", "secret", "auth", "user", "admin", "root", "guest", "pwd",
+    "status", "model", "com", "org", "net", "tmp", "var", "src", "end",
+    "one", "two", "new", "now", "yes", "docker", "harbor", "local",
+})
+_SHORT_SECRET_KEY_SRC = (
+    r"(?:(?:api|access|private|secret|auth|client|user|db|proxy|basic|http|https|judge|service)[_-]?)?"
+    r"(?:api[_-]?key|apikey|passw(?:or)?d|pwd|pass(?:phrase|code)?|"
+    r"token|secret|key|auth(?:orization|entication)?|bearer|"
+    r"credentials?|userinfo|user(?:[_-]?name)?|login|account|cookie|sig(?:nature)?)"
+    r"|unauthori[sz]ed"
+    r"|auth(?:orization|entication)?\s+(?:failed|error|denied|rejected)"
+)
+_PATH_INDEX_RE = re.compile(r"\[[^\]]*\]")
+
+
+def _collect_secrets_by_tier(
+    environ: Mapping[str, str] | None = None,
+    extra_secrets: Sequence[str] = (),
+) -> tuple[list[str], list[str], list[str]]:
+    """Partition active secrets into `(long >=8, standalone 3..7, contextual)`, sorted longest-first (#914, #1504)."""
+    env = os.environ if environ is None else environ
+    long_secrets: list[str] = []
+    medium_secrets: list[str] = []
+    contextual_secrets: list[str] = []
+    for key_name in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY"):
+        val = (env.get(key_name) or "").strip()
+        if len(val) >= 8 and not _REDACTED_PLACEHOLDER_RE.fullmatch(val):
+            long_secrets.append(val)
+    for item in extra_secrets:
+        s = str(item or "").strip()
+        if not s or _REDACTED_PLACEHOLDER_RE.fullmatch(s):
+            continue
+        if len(s) >= 8:
+            long_secrets.append(s)
+        elif len(s) >= 3 and not s.isdigit() and s.lower() not in _CONTEXT_ONLY_SHORT_SECRETS:
+            medium_secrets.append(s)
+        else:
+            contextual_secrets.append(s)
+    return (
+        sorted(set(long_secrets), key=len, reverse=True),
+        sorted(set(medium_secrets), key=len, reverse=True),
+        sorted(set(contextual_secrets), key=len, reverse=True),
+    )
+
+
+def _short_token_re(secret: str) -> re.Pattern[str]:
+    return re.compile(rf"(?<![A-Za-z0-9_]){re.escape(secret)}(?![A-Za-z0-9_])")
+
+
+def _short_secret_context_patterns(secret: str) -> list[re.Pattern[str]]:
+    escaped = re.escape(secret)
+    tail = r"(?=$|[\s'\",;)\]}&!?]|\.(?:$|\s))"
+    key_prefix = rf"(?<![A-Za-z0-9])(?:{_SHORT_SECRET_KEY_SRC})"
+    patterns = [
+        re.compile(rf"(?i)({key_prefix}['\"]?\s*[:=]\s*['\"(]?){escaped}{tail}"),
+        re.compile(rf"(?i)(\bAuthorization['\"]?\s*[:=]\s*['\"]?(?:Bearer|Basic)\s+){escaped}{tail}"),
+        re.compile(rf"(?i)((?:\bBearer|--(?:{_SHORT_SECRET_KEY_SRC}))\s+['\"]?){escaped}{tail}"),
+        re.compile(rf"(?i)({key_prefix}\s+['\"(]){escaped}(?=['\")])"),
+    ]
+    if secret.lower() not in _SHORT_SECRET_STOPWORDS:
+        patterns.append(re.compile(rf"(?i)({key_prefix}\s+){escaped}{tail}"))
+    return patterns
+
+
+def _is_secret_field_path(loc: str) -> bool:
+    """Return True when a JSON-path location from `_iter_strings` addresses a secret, header, or username value."""
+    parts = [_PATH_INDEX_RE.sub("", part) for part in str(loc or "").split(".") if part]
+    if not parts or parts[-1] in ("$", "<key>"):
+        return False
+    leaf = parts[-1]
+    if _is_judge_secret_key(leaf) or _is_headers_key(leaf) or _is_username_key(leaf):
+        return True
+    if len(parts) >= 2 and _is_headers_key(parts[-2]):
+        return True
+    return False
+
+
+def _secret_field_contains_short_secret(text: str, secret: str) -> bool:
+    """Return True when a secret/headers field value contains a contextual short secret."""
+    stripped = text.strip()
+    if not stripped or _REDACTED_PLACEHOLDER_RE.fullmatch(stripped):
+        return False
+    if stripped == secret:
+        return True
+    if stripped.startswith("{"):
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, Mapping):
+            token_re = _short_token_re(secret)
+            for val in parsed.values():
+                if isinstance(val, str):
+                    vs = val.strip()
+                    if vs and not _REDACTED_PLACEHOLDER_RE.fullmatch(vs) and (vs == secret or token_re.search(vs)):
+                        return True
+            return False
+    return False
+
+
+def _strip_url_fragment(match: re.Match[str]) -> str:
+    """Drop `#fragment` from a URL in free-form text while preserving trailing sentence/wrapper punctuation."""
+    frag = match.group(2)
+    stripped = frag.rstrip(".,;:)]}")
+    trailing = frag[len(stripped):]
+    return f"{match.group(1)}{trailing}"
+
+
 def sanitize_secret_text(
     text: str,
     *,
     environ: Mapping[str, str] | None = None,
     extra_secrets: Sequence[str] = (),
 ) -> str:
-    """Redact any provider API key or token-like secret from free-form error/log text (issue #914)."""
+    """Redact any provider API key, URL credential, or token-like secret from free-form error/log text (#914, #1504)."""
     out = str(text or "")
-    env = os.environ if environ is None else environ
-    secrets: list[str] = []
-    for key_name in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY"):
-        val = (env.get(key_name) or "").strip()
-        if len(val) >= 8:
-            secrets.append(val)
-    for item in extra_secrets:
-        s = str(item or "").strip()
-        if len(s) >= 8:
-            secrets.append(s)
-    for secret in sorted(set(secrets), key=len, reverse=True):
+    long_secrets, medium_secrets, contextual_secrets = _collect_secrets_by_tier(
+        environ=environ, extra_secrets=extra_secrets,
+    )
+    out = _URL_FRAGMENT_RE.sub(_strip_url_fragment, out)
+    for secret in long_secrets:
         out = out.replace(secret, "[REDACTED_API_KEY]")
-    return _SECRET_VALUE_RE.sub("[REDACTED_API_KEY]", out)
+    out = _HTTP_URL_CREDENTIALS_RE.sub(r"\1", out)
+    out = _URL_QUERY_PAIR_RE.sub(
+        lambda m: f"{m.group(1)}{m.group(2)}=[REDACTED]" if _is_secret_url_query_key(m.group(2)) else m.group(0),
+        out,
+    )
+    out = _BEARER_TOKEN_RE.sub(r"\1[REDACTED_API_KEY]", out)
+    out = _SECRET_VALUE_RE.sub("[REDACTED_API_KEY]", out)
+    for secret in medium_secrets:
+        out = _short_token_re(secret).sub("[REDACTED]", out)
+    for secret in contextual_secrets:
+        for pat in _short_secret_context_patterns(secret):
+            out = pat.sub(r"\g<1>[REDACTED]", out)
+    return out
 
 
 def assert_no_secrets_in_record(
@@ -354,28 +608,77 @@ def assert_no_secrets_in_record(
     environ: Mapping[str, str] | None = None,
     extra_secrets: Sequence[str] = (),
 ) -> None:
-    """Fail fast if any provider API key or token-like secret appears anywhere inside a record before writing."""
-    env = os.environ if environ is None else environ
-    secrets: list[str] = []
-    for key_name in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY"):
-        val = (env.get(key_name) or "").strip()
-        if len(val) >= 8:
-            secrets.append(val)
-    for item in extra_secrets:
-        s = str(item or "").strip()
-        if len(s) >= 8:
-            secrets.append(s)
+    """Fail fast if any provider API key, URL credential, or token-like secret appears anywhere inside a record."""
+    from urllib.parse import unquote, unquote_plus
+
+    long_secrets, medium_secrets, contextual_secrets = _collect_secrets_by_tier(
+        environ=environ, extra_secrets=extra_secrets,
+    )
+    medium_patterns = [_short_token_re(secret) for secret in medium_secrets]
+    contextual_patterns = [(secret, _short_secret_context_patterns(secret)) for secret in contextual_secrets]
 
     for loc, text in _iter_strings(payload):
-        for secret in secrets:
+        for secret in long_secrets:
             if secret in text:
                 raise RuntimeError(
                     f"REFUSED to write record: API key leaked into field {loc} (issue #914)"
                 )
+        for pat in medium_patterns:
+            if pat.search(text):
+                raise RuntimeError(
+                    f"REFUSED to write record: API key leaked into field {loc} (issue #914)"
+                )
+        if contextual_patterns:
+            secret_field = _is_secret_field_path(loc)
+            for secret, patterns in contextual_patterns:
+                if (secret_field and _secret_field_contains_short_secret(text, secret)) or any(
+                    pat.search(text) for pat in patterns
+                ):
+                    raise RuntimeError(
+                        f"REFUSED to write record: API key leaked into field {loc} (issue #914)"
+                    )
         if _SECRET_VALUE_RE.search(text):
             raise RuntimeError(
                 f"REFUSED to write record: secret token pattern detected in field {loc} (issue #914)"
             )
+        if _HTTP_URL_CREDENTIALS_RE.search(text):
+            raise RuntimeError(
+                f"REFUSED to write record: URL credentials detected in field {loc} (issue #1504)"
+            )
+        for match in _URL_QUERY_PAIR_RE.finditer(text):
+            if _is_secret_url_query_key(match.group(2)):
+                val = match.group(3).rstrip(".,;:)}")
+                if val and not _REDACTED_PLACEHOLDER_RE.fullmatch(val):
+                    raise RuntimeError(
+                        f"REFUSED to write record: URL query credentials detected in field {loc} (issue #1504)"
+                    )
+        for match in _URL_FRAGMENT_RE.finditer(text):
+            frag = match.group(2).rstrip(".,;:)]}")
+            if not frag:
+                continue
+            if contextual_secrets and (
+                frag in contextual_secrets
+                or any(unquote(frag) == s or unquote_plus(frag) == s for s in contextual_secrets)
+            ):
+                raise RuntimeError(
+                    f"REFUSED to write record: URL fragment credentials detected in field {loc} (issue #1504)"
+                )
+            frag_pairs_src = frag.split("?", 1)[-1]
+            for raw_pair in re.split(r"[&;]", frag_pairs_src):
+                if "=" not in raw_pair:
+                    continue
+                raw_k, raw_v = raw_pair.split("=", 1)
+                val = raw_v.strip()
+                norm_k = unquote_plus(raw_k).strip().lower()
+                if (
+                    val
+                    and norm_k not in ("token_type", "expires_in", "scope")
+                    and _is_secret_url_query_key(raw_k)
+                    and not _REDACTED_PLACEHOLDER_RE.fullmatch(val)
+                ):
+                    raise RuntimeError(
+                        f"REFUSED to write record: URL fragment credentials detected in field {loc} (issue #1504)"
+                    )
 
 
 def sanitize_url_without_credentials(url: str) -> str:
@@ -386,6 +689,327 @@ def sanitize_url_without_credentials(url: str) -> str:
     if not parts.scheme:
         return str(url or "").strip()
     return urlunsplit((parts.scheme, parts.netloc.rsplit("@", 1)[-1], parts.path, "", ""))
+
+
+def sanitize_url_preserving_non_secret_query(url: str) -> str:
+    """Strip userinfo, fragment, and secret query params from a URL while preserving non-secret query params (#1504)."""
+    from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+    raw = str(url or "").strip()
+    parts = urlsplit(raw)
+    if not parts.scheme:
+        return raw
+    clean_netloc = parts.netloc.rsplit("@", 1)[-1]
+    if not parts.query:
+        return urlunsplit((parts.scheme, clean_netloc, parts.path, "", ""))
+    kept = [
+        (k, v)
+        for k, v in parse_qsl(parts.query, keep_blank_values=True)
+        if not _is_secret_url_query_key(k) and not _SECRET_VALUE_RE.search(v)
+    ]
+    clean_query = urlencode(sorted(kept), doseq=False) if kept else ""
+    return urlunsplit((parts.scheme, clean_netloc, parts.path, clean_query, ""))
+
+
+def extract_url_credentials(url: str | None) -> list[str]:
+    """Extract secret substrings (userinfo, username, password, credential query values, fragments) from a URL (#1504)."""
+    from urllib.parse import parse_qsl, unquote, unquote_plus, urlsplit
+
+    raw = str(url or "").strip()
+    if not raw or "://" not in raw:
+        return []
+    parts = urlsplit(raw)
+    found: list[str] = []
+
+    def _add(candidate: str) -> None:
+        stripped = candidate.strip()
+        if stripped and not _REDACTED_PLACEHOLDER_RE.fullmatch(stripped):
+            found.append(candidate)
+            if stripped.lower().startswith("bearer "):
+                tok = stripped[7:].strip()
+                if tok and not _REDACTED_PLACEHOLDER_RE.fullmatch(tok):
+                    found.append(tok)
+
+    if "@" in parts.netloc:
+        userinfo = parts.netloc.rsplit("@", 1)[0]
+        for candidate in (userinfo, unquote(userinfo)):
+            _add(candidate)
+        if parts.username:
+            for candidate in (parts.username, unquote(parts.username)):
+                _add(candidate)
+        if parts.password:
+            for candidate in (parts.password, unquote(parts.password)):
+                _add(candidate)
+    if parts.query:
+        for raw_pair in parts.query.split("&"):
+            if not raw_pair or "=" not in raw_pair:
+                continue
+            raw_k, raw_v = raw_pair.split("=", 1)
+            if not raw_v or not _is_secret_url_query_key(raw_k):
+                continue
+            for candidate in (raw_v, unquote(raw_v), unquote_plus(raw_v)):
+                _add(candidate)
+        for qk, qv in parse_qsl(parts.query, keep_blank_values=False):
+            if _is_secret_url_query_key(qk):
+                _add(qv)
+    if parts.fragment:
+        for candidate in (parts.fragment, unquote(parts.fragment), unquote_plus(parts.fragment)):
+            _add(candidate)
+        frag_pairs_src = parts.fragment.split("?", 1)[-1]
+        for raw_pair in re.split(r"[&;]", frag_pairs_src):
+            if not raw_pair or "=" not in raw_pair:
+                continue
+            raw_k, raw_v = raw_pair.split("=", 1)
+            if not raw_k.strip() or not raw_v or not raw_v.strip("="):
+                continue
+            norm_k = unquote_plus(raw_k).strip().lower()
+            if norm_k in ("token_type", "expires_in", "scope") and not _SECRET_VALUE_RE.search(raw_v):
+                continue
+            for candidate in (raw_v, unquote(raw_v), unquote_plus(raw_v)):
+                _add(candidate)
+    return list(dict.fromkeys(found))
+
+
+def _malformed_json_has_secret_key(text: str, *, ignore_pass: bool = False) -> bool:
+    """Return True when malformed JSON-like text contains a secret, header, or username key (#1504)."""
+    stripped = str(text or "").strip()
+    if not _MALFORMED_JSON_CONTAINER_START_RE.match(stripped):
+        return False
+    for match in _MALFORMED_JSON_KEY_RE.finditer(stripped):
+        key = match.group(1) or match.group(2) or ""
+        if ignore_pass and key.strip().lower() == "pass":
+            continue
+        if _is_judge_secret_key(key) or _is_headers_key(key) or _is_username_key(key):
+            return True
+    return False
+
+
+def extract_secret_values_from_judge(judge: Any) -> list[str]:
+    """Extract raw secret values from a judge/config dict or list so leak checks catch non-prefixed secrets too."""
+    found: list[str] = []
+
+    def _decode_malformed_match_val(match: re.Match[str]) -> str | None:
+        dq, sq, trunc, bare = match.group(3), match.group(4), match.group(5), match.group(6)
+        if dq is not None:
+            try:
+                decoded = json.loads(f'"{dq}"')
+                return decoded if isinstance(decoded, str) else dq
+            except json.JSONDecodeError:
+                return dq
+        if sq is not None:
+            return sq
+        if trunc is not None:
+            return trunc
+        if bare is not None:
+            if bare.lower() in _MALFORMED_JSON_LITERAL_VALUES:
+                return None
+            return bare
+        return None
+
+    def _collect_malformed_json(text: str, *, all_values_secret: bool, depth: int) -> None:
+        for url_match in _EMBEDDED_URL_RE.finditer(text):
+            raw_url = url_match.group(0).rstrip(",}])")
+            found.extend(extract_url_credentials(raw_url))
+        if not all_values_secret:
+            for hdr_match in _MALFORMED_JSON_HEADERS_BLOCK_RE.finditer(text):
+                hdr_key = hdr_match.group(1) or hdr_match.group(2) or ""
+                if _is_headers_key(hdr_key):
+                    _collect_malformed_json(
+                        "{" + hdr_match.group(3),
+                        all_values_secret=True,
+                        depth=depth,
+                    )
+        kv_matched = False
+        for kv_match in _MALFORMED_JSON_KV_RE.finditer(text):
+            kv_matched = True
+            key = kv_match.group(1) or kv_match.group(2) or ""
+            val = _decode_malformed_match_val(kv_match)
+            if val is None:
+                continue
+            if all_values_secret or _is_headers_key(key) or _is_judge_secret_key(key) or _is_username_key(key):
+                _collect_secret_val(val, _depth=depth + 1)
+        if all_values_secret and not kv_matched and text.lstrip().startswith("["):
+            for str_match in _MALFORMED_JSON_QUOTED_STR_RE.finditer(text):
+                dq, sq, trunc = str_match.group(1), str_match.group(2), str_match.group(3)
+                if dq is not None:
+                    try:
+                        decoded = json.loads(f'"{dq}"')
+                        val: str | None = decoded if isinstance(decoded, str) else dq
+                    except json.JSONDecodeError:
+                        val = dq
+                else:
+                    val = sq if sq is not None else trunc
+                if val is not None:
+                    _collect_secret_val(val, _depth=depth + 1)
+
+    def _collect_secret_val(val: Any, *, _depth: int = 0) -> None:
+        if isinstance(val, str):
+            s = val.strip()
+            if not s or _REDACTED_PLACEHOLDER_RE.fullmatch(s):
+                return
+            if s.startswith(("{", "[")):
+                try:
+                    parsed = json.loads(s)
+                except (json.JSONDecodeError, RecursionError):
+                    parsed = None
+                if isinstance(parsed, (Mapping, list)):
+                    try:
+                        _collect_secret_val(parsed, _depth=_depth + 1)
+                        return
+                    except RecursionError:
+                        pass
+                if _depth < 3:
+                    _collect_malformed_json(s, all_values_secret=True, depth=_depth)
+            found.append(s)
+            if s.lower().startswith("bearer "):
+                tok = s[7:].strip()
+                if tok and not _REDACTED_PLACEHOLDER_RE.fullmatch(tok):
+                    found.append(tok)
+            if "://" in s:
+                found.extend(extract_url_credentials(s))
+        elif isinstance(val, Mapping):
+            for v in val.values():
+                _collect_secret_val(v, _depth=_depth)
+        elif isinstance(val, (list, tuple)):
+            for item in val:
+                _collect_secret_val(item, _depth=_depth)
+
+    def _walk(obj: Any) -> None:
+        if isinstance(obj, Mapping):
+            for k, v in obj.items():
+                key_str = str(k)
+                if _is_headers_key(key_str) or _is_judge_secret_key(key_str) or _is_username_key(key_str):
+                    _collect_secret_val(v)
+                else:
+                    _walk(v)
+        elif isinstance(obj, (list, tuple)):
+            for item in obj:
+                _walk(item)
+        elif isinstance(obj, str):
+            stripped = obj.strip()
+            if not stripped or _REDACTED_PLACEHOLDER_RE.fullmatch(stripped):
+                return
+            if stripped.startswith(("{", "[")):
+                try:
+                    parsed = json.loads(stripped)
+                except (json.JSONDecodeError, RecursionError):
+                    parsed = None
+                if isinstance(parsed, (dict, list)):
+                    try:
+                        _walk(parsed)
+                        return
+                    except RecursionError:
+                        pass
+                _collect_malformed_json(stripped, all_values_secret=False, depth=0)
+            found.extend(extract_url_credentials(obj))
+
+    try:
+        _walk(judge)
+    except RecursionError:
+        pass
+    return list(dict.fromkeys(found))
+
+
+def sanitize_judge_record(
+    judge: Any,
+    *,
+    environ: Mapping[str, str] | None = None,
+    extra_secrets: Sequence[str] = (),
+    preserve_non_secret_query: bool = False,
+) -> Any:
+    """Return a copy of a judge/config structure with all credentials, secret fields, headers, and URL secrets masked."""
+    if judge is None:
+        return None
+    if isinstance(judge, Mapping):
+        out: dict[Any, Any] = {}
+        for k, v in judge.items():
+            key_str = str(k)
+            out_key: Any = sanitize_secret_text(k, environ=environ, extra_secrets=extra_secrets) if isinstance(k, str) else k
+            if _is_headers_key(key_str):
+                if isinstance(v, Mapping):
+                    out[out_key] = {
+                        (
+                            sanitize_secret_text(hk, environ=environ, extra_secrets=extra_secrets)
+                            if isinstance(hk, str)
+                            else hk
+                        ): ("[REDACTED]" if hv not in (None, "") else hv)
+                        for hk, hv in v.items()
+                    }
+                elif isinstance(v, str) and v.strip().startswith("{"):
+                    try:
+                        parsed_hdr = json.loads(v.strip())
+                    except (json.JSONDecodeError, RecursionError):
+                        parsed_hdr = None
+                    if isinstance(parsed_hdr, Mapping):
+                        out[out_key] = json.dumps(
+                            {
+                                (
+                                    sanitize_secret_text(hk, environ=environ, extra_secrets=extra_secrets)
+                                    if isinstance(hk, str)
+                                    else hk
+                                ): ("[REDACTED]" if hv not in (None, "") else hv)
+                                for hk, hv in parsed_hdr.items()
+                            },
+                            ensure_ascii=False,
+                            sort_keys=True,
+                        )
+                    else:
+                        out[out_key] = "[REDACTED]"
+                elif v not in (None, "", False):
+                    out[out_key] = "[REDACTED]"
+                else:
+                    out[out_key] = v
+            elif _is_judge_secret_key(key_str) or _is_username_key(key_str):
+                if v is None or isinstance(v, bool) or v == "":
+                    out[out_key] = v
+                else:
+                    out[out_key] = "[REDACTED]"
+            else:
+                out[out_key] = sanitize_judge_record(
+                    v,
+                    environ=environ,
+                    extra_secrets=extra_secrets,
+                    preserve_non_secret_query=preserve_non_secret_query,
+                )
+        return out
+    if isinstance(judge, (list, tuple)):
+        return [
+            sanitize_judge_record(
+                item,
+                environ=environ,
+                extra_secrets=extra_secrets,
+                preserve_non_secret_query=preserve_non_secret_query,
+            )
+            for item in judge
+        ]
+    if isinstance(judge, str):
+        stripped = judge.strip()
+        if _REDACTED_PLACEHOLDER_RE.fullmatch(stripped):
+            return judge
+        if _FULL_URL_RE.match(stripped):
+            cleaned_url = (
+                sanitize_url_preserving_non_secret_query(stripped)
+                if preserve_non_secret_query
+                else sanitize_url_without_credentials(stripped)
+            )
+            return sanitize_secret_text(cleaned_url, environ=environ, extra_secrets=extra_secrets)
+        if stripped.startswith(("{", "[")):
+            try:
+                parsed = json.loads(stripped)
+                if not isinstance(parsed, (dict, list)):
+                    return "[REDACTED]"
+                scrubbed_parsed = sanitize_judge_record(
+                    parsed,
+                    environ=environ,
+                    extra_secrets=extra_secrets,
+                    preserve_non_secret_query=preserve_non_secret_query,
+                )
+                if scrubbed_parsed != parsed:
+                    return json.dumps(scrubbed_parsed, ensure_ascii=False, sort_keys=True)
+            except (json.JSONDecodeError, RecursionError):
+                return "[REDACTED]"
+        return sanitize_secret_text(judge, environ=environ, extra_secrets=extra_secrets)
+    return judge
 
 
 def is_loglikelihood_task(task: str) -> bool:

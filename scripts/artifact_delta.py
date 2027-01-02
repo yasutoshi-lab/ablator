@@ -187,7 +187,7 @@ def read_basis(path: str) -> torch.Tensor:
     if p.suffix == ".safetensors":
         with safe_open(p, framework="pt") as f:
             return f.get_tensor("direction").double()
-    return torch.load(p, map_location="cpu").double()
+    return torch.load(p, map_location="cpu", weights_only=True).double()
 
 
 def match_controls(args) -> dict[str, Checkpoint]:

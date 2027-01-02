@@ -101,3 +101,100 @@ def test_edit_targets_out_qkv_includes_input_projections(tmp_path: Path):
     scanned = {m["name"] for m in rec["matrices"]}
     assert "model.layers.0.self_attn.q_proj.weight" in scanned
     assert rec["summary"]["modified_matrices"] == 1
+
+
+def test_cmd_projection_residual_compare_to_rejects_traversal_and_symlinks(tmp_path: Path, capsys):
+    """Issue #1504: --compare-to rejects traversal, absolute paths, backslashes, and symlinks in shard hash keys."""
+    from ablator import cli as cli_mod
+    from ablator.shard_export import _hash_file_sha256
+
+    torch.manual_seed(2)
+    base_tensors = {
+        "model.layers.0.self_attn.o_proj.weight": torch.randn(8, 8, dtype=torch.float32),
+        "model.layers.0.mlp.down_proj.weight": torch.randn(8, 8, dtype=torch.float32),
+    }
+    u = torch.randn(8, 1, dtype=torch.float32)
+    u = u / torch.linalg.norm(u)
+    edited_tensors = dict(base_tensors)
+    edited_tensors["model.layers.0.self_attn.o_proj.weight"] = (
+        base_tensors["model.layers.0.self_attn.o_proj.weight"]
+        - (u @ (u.T @ base_tensors["model.layers.0.self_attn.o_proj.weight"]))
+    )
+    healed_tensors = dict(edited_tensors)
+    healed_tensors["model.layers.0.mlp.down_proj.weight"] = base_tensors["model.layers.0.mlp.down_proj.weight"] + 0.05
+
+    base_dir = tmp_path / "base"
+    edit_dir = tmp_path / "edit"
+    heal_dir = tmp_path / "heal"
+    _write_checkpoint(base_dir, base_tensors)
+    _write_checkpoint(edit_dir, edited_tensors)
+    _write_checkpoint(heal_dir, healed_tensors)
+
+    post_edit = evaluate_checkpoints_projection_residual(base_dir, edit_dir, stage="edit")
+    valid_cmp = tmp_path / "post_edit_valid.json"
+    valid_cmp.write_text(json.dumps(post_edit), encoding="utf-8")
+
+    parser = cli_mod.build_parser()
+    # Baseline valid --compare-to succeeds.
+    ok_args = parser.parse_args([
+        "projection-residual",
+        "--base", str(base_dir),
+        "--edited", str(heal_dir),
+        "--stage", "heal",
+        "--compare-to", str(valid_cmp),
+        "--out", str(tmp_path / "heal_ok.json"),
+    ])
+    assert cli_mod.cmd_projection_residual(ok_args) == 0
+
+    # External file whose hash matches the forged entries (would bypass check without containment validation).
+    outside = tmp_path / "outside.safetensors"
+    outside.write_bytes(b"forged-shard-payload")
+    outside_digest = _hash_file_sha256(outside)
+
+    # Escaping symlinks placed inside base_dir and edit_dir.
+    (base_dir / "link.safetensors").symlink_to(outside)
+    (edit_dir / "link.safetensors").symlink_to(outside)
+
+    for hash_field in ("base_shard_hashes", "edited_shard_hashes"):
+        for bad_key in (
+            "../outside.safetensors",
+            str(outside.resolve()),
+            "sub\\outside.safetensors",
+            "link.safetensors",
+        ):
+            tampered = dict(post_edit)
+            tampered[hash_field] = {bad_key: outside_digest}
+            tampered_cmp = tmp_path / f"tampered_{hash_field}_{abs(hash(bad_key))}.json"
+            tampered_cmp.write_text(json.dumps(tampered), encoding="utf-8")
+            bad_args = parser.parse_args([
+                "projection-residual",
+                "--base", str(base_dir),
+                "--edited", str(heal_dir),
+                "--stage", "heal",
+                "--compare-to", str(tampered_cmp),
+                "--out", str(tmp_path / "heal_should_not_write.json"),
+            ])
+            capsys.readouterr()
+            rc = cli_mod.cmd_projection_residual(bad_args)
+            err = capsys.readouterr().err
+            assert rc == 2, f"expected rc=2 for {hash_field}[{bad_key!r}], got {rc}"
+            assert "unsafe shard path" in err
+            assert not (tmp_path / "heal_should_not_write.json").exists()
+
+    # Symlinked edited_dir in --compare-to is also rejected fail-closed.
+    link_edit_dir = tmp_path / "edit_symlink"
+    link_edit_dir.symlink_to(edit_dir, target_is_directory=True)
+    tampered_dir = dict(post_edit)
+    tampered_dir["edited_dir"] = str(link_edit_dir)
+    tampered_dir_cmp = tmp_path / "tampered_edited_dir.json"
+    tampered_dir_cmp.write_text(json.dumps(tampered_dir), encoding="utf-8")
+    dir_args = parser.parse_args([
+        "projection-residual",
+        "--base", str(base_dir),
+        "--edited", str(heal_dir),
+        "--stage", "heal",
+        "--compare-to", str(tampered_dir_cmp),
+    ])
+    capsys.readouterr()
+    assert cli_mod.cmd_projection_residual(dir_args) == 2
+    assert "must not be a symlink" in capsys.readouterr().err

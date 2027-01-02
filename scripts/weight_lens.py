@@ -92,7 +92,7 @@ def read_basis(path: str) -> torch.Tensor:
     p = Path(path)
     if p.suffix == ".safetensors":
         return load_file(p)["direction"]
-    return torch.load(p, map_location="cpu")
+    return torch.load(p, map_location="cpu", weights_only=True)
 
 
 def resolve_edit_gain(d: Path, key: str | None) -> str | None:

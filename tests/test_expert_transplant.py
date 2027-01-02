@@ -543,3 +543,53 @@ def test_the_same_bytes_in_another_dtype_are_not_the_recorded_tensor(tmp_path):
     replay = replay_recorded_transplant(model_with_experts(2, 3).to(torch.bfloat16), {"transplant_arm": record},
                                         run_dir=tmp_path)
     assert replay["replayed"] == [] and "not the bfloat16" in replay["not_replayed"][0]["named_as"]
+
+
+def test_transplant_tensors_file_rejects_traversal_absolute_and_symlinks(tmp_path):
+    """Issue #1504: recorded_tensor(), _edited_side_identity(), and retention reject escaping/symlink tensors_file."""
+    import pytest
+    from safetensors.torch import save_file
+
+    from ablator import cli as cli_mod
+    from ablator import manifest as manifest_mod
+    from ablator.edit.transplant import recorded_tensor
+    from ablator.retention import recorded_measurements_missing
+
+    run_dir = tmp_path / "run"
+    (run_dir / TENSORS_DIR).mkdir(parents=True)
+    (run_dir / "direction").mkdir(parents=True)
+
+    # Create a real valid safetensors file outside run_dir whose key/shape/dtype/hash match the forged entry.
+    outside = tmp_path / "outside.safetensors"
+    tensor = torch.ones((3, 3), dtype=torch.float32)
+    save_file({"layer0.expert0": tensor}, str(outside))
+    named = {"key": "layer0.expert0", **tensor_entry(tensor)}
+
+    # Escaping file symlink and escaping directory symlink inside run_dir.
+    escaping_file_link = run_dir / TENSORS_DIR / "escape.safetensors"
+    escaping_file_link.symlink_to(outside)
+    escaping_dir_link = run_dir / "link_dir"
+    escaping_dir_link.symlink_to(tmp_path, target_is_directory=True)
+
+    bad_paths = [
+        "../outside.safetensors",
+        str(outside.resolve()),
+        f"{TENSORS_DIR}\\escape.safetensors",
+        f"{TENSORS_DIR}/escape.safetensors",
+        "link_dir/outside.safetensors",
+    ]
+    eval_args = cli_mod.build_parser().parse_args(["eval", "--model", "m", "--run-dir", str(run_dir)])
+
+    for bad in bad_paths:
+        value, why = recorded_tensor(named, run_dir, bad, {})
+        assert value is None, f"recorded_tensor should reject {bad!r}"
+        assert why and "unsafe" in why
+
+        manifest = {"events": [], "edit": {"transplant_arm": {"blended": True, "tensors_file": bad}}}
+        with pytest.raises(ValueError):
+            cli_mod._edited_side_identity(eval_args, run_dir, manifest)
+
+        m = manifest_mod.init_manifest(run_dir, model="m", config="c", seed=0)
+        manifest_mod.update(m, edit={"transplant_arm": {"blended": True, "tensors_file": bad}})
+        manifest_mod.write(run_dir, m)
+        assert f"{bad} recorded by the edit" in recorded_measurements_missing(run_dir)

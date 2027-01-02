@@ -446,6 +446,19 @@ def _stage1_skip_reason(stage1_summary: Mapping[str, Any]) -> str:
     return f"stage1_gate_not_passed: verdict={verdict}{detail}"
 
 
+def normalize_bfcl_endpoint_for_comparison(url: str) -> str:
+    """Normalize a BFCL endpoint URL for distinctness comparisons while preserving non-secret query params (#1504)."""
+    from urllib.parse import urlsplit, urlunsplit
+
+    from ..api_provider import sanitize_url_preserving_non_secret_query
+
+    cleaned = sanitize_url_preserving_non_secret_query(url)
+    parts = urlsplit(cleaned)
+    if not parts.scheme:
+        return cleaned.rstrip("/")
+    return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), parts.path.rstrip("/"), parts.query, ""))
+
+
 def parse_bfcl_endpoints(
     raw_endpoints: str | None,
     *,
@@ -514,12 +527,15 @@ def parse_bfcl_endpoints(
             f"--bfcl-endpoints is missing endpoint(s) for candidate(s): {', '.join(missing)} (issue #915)"
         )
 
+    from ..api_provider import sanitize_url_without_credentials
+
     seen_urls: dict[str, str] = {}
     for cid in cids:
-        norm_url = mapping[cid].rstrip("/")
+        safe_url = sanitize_url_without_credentials(mapping[cid])
+        norm_url = normalize_bfcl_endpoint_for_comparison(mapping[cid])
         if norm_url in seen_urls:
             raise ValueError(
-                f"--bfcl-endpoints assigns the same server URL {mapping[cid]!r} to both "
+                f"--bfcl-endpoints assigns the same server URL {safe_url!r} to both "
                 f"{seen_urls[norm_url]!r} and {cid!r}; each candidate requires its own verified server (issue #915)"
             )
         seen_urls[norm_url] = cid
@@ -691,6 +707,9 @@ def run_bfcl_generate_and_evaluate(
     Passes ``endpoint`` via ``OPENAI_BASE_URL`` and ``model_name`` via ``--model`` to both commands
     in ``cwd=bfcl_dir`` so generated outputs and score files stay colocated and model IDs match.
     """
+    from ..api_provider import extract_url_credentials, sanitize_secret_text
+
+    url_secrets = extract_url_credentials(endpoint)
     work_dir = Path(bfcl_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
     for stale_name in ("result", "score"):
@@ -713,10 +732,10 @@ def run_bfcl_generate_and_evaluate(
             "generate_command": gen_cmd,
             "evaluate_command": None,
             "score": None,
-            "error": f"failed to launch bfcl generate: {exc}",
+            "error": sanitize_secret_text(f"failed to launch bfcl generate: {exc}", extra_secrets=url_secrets),
         }
     if gen_proc.returncode != 0:
-        stderr = (getattr(gen_proc, "stderr", "") or "")[-2000:]
+        stderr = sanitize_secret_text((getattr(gen_proc, "stderr", "") or "")[-2000:], extra_secrets=url_secrets)
         return {
             "ok": False,
             "phase": "generate",
@@ -727,6 +746,7 @@ def run_bfcl_generate_and_evaluate(
             "error": f"bfcl generate failed (exit {gen_proc.returncode}): {stderr}",
         }
     eval_res = run_bfcl_evaluate(work_dir, model_arg=model_name, tasks=tasks, run=run)
+    eval_err = eval_res.get("error")
     return {
         "ok": bool(eval_res["ok"]),
         "phase": "evaluate",
@@ -734,7 +754,7 @@ def run_bfcl_generate_and_evaluate(
         "generate_command": gen_cmd,
         "evaluate_command": eval_res.get("command"),
         "score": eval_res.get("score"),
-        "error": eval_res.get("error"),
+        "error": sanitize_secret_text(eval_err, extra_secrets=url_secrets) if eval_err is not None else None,
     }
 
 

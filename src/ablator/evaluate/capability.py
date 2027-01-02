@@ -17,12 +17,13 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 _ORIG_SUBPROCESS_RUN = subprocess.run
 
@@ -574,6 +575,507 @@ def validate_requested_cap(
         )
 
 
+def _assert_no_env_provider_keys(
+    payload: Any,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> None:
+    """Fail fast if any active provider API key from `environ` appears anywhere in `payload` (#914)."""
+    from urllib.parse import unquote, unquote_plus
+
+    from ..api_provider import _collect_secrets_by_tier, _iter_strings
+
+    env_long_secrets, _, _ = _collect_secrets_by_tier(environ=environ, extra_secrets=())
+    if not env_long_secrets:
+        return
+    for loc, text in _iter_strings(payload):
+        decoded_candidates = (text, unquote(text), unquote_plus(text))
+        for secret in env_long_secrets:
+            if any(secret in cand for cand in decoded_candidates):
+                raise RuntimeError(
+                    f"REFUSED to write record: API key leaked into field {loc} (issue #914)"
+                )
+
+
+def _extract_lm_eval_model_args_base_url_secrets(model_args: Any) -> list[str]:
+    """Extract URL credential substrings from `base_url` inside lm-eval `model_args`, if present (#1504)."""
+    if not model_args:
+        return []
+    from ..api_provider import extract_url_credentials
+
+    found: list[str] = []
+    if isinstance(model_args, Mapping):
+        raw_url = model_args.get("base_url")
+        if isinstance(raw_url, str):
+            found.extend(extract_url_credentials(raw_url))
+        return list(dict.fromkeys(found))
+    if not isinstance(model_args, str):
+        return []
+    text = model_args.strip()
+    if not text:
+        return []
+    if text.startswith("{"):
+        try:
+            parsed = json.loads(text)
+        except (json.JSONDecodeError, RecursionError):
+            return []
+        if isinstance(parsed, Mapping) and isinstance(parsed.get("base_url"), str):
+            found.extend(extract_url_credentials(parsed["base_url"]))
+        return list(dict.fromkeys(found))
+    from ..vllm_determinism import _split_model_args_string
+
+    for part in _split_model_args_string(text):
+        if "=" not in part:
+            continue
+        k, raw_v = part.split("=", 1)
+        if k.strip() != "base_url":
+            continue
+        val = raw_v.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        found.extend(extract_url_credentials(val))
+    return list(dict.fromkeys(found))
+
+
+def _sanitize_lm_eval_model_args_base_url(
+    model_args: Any,
+    *,
+    preserve_non_secret_query: bool = False,
+) -> Any:
+    """Sanitize ONLY the `base_url` entry inside lm-eval `model_args`, leaving all other fields intact (#1504)."""
+    if not model_args:
+        return model_args
+    from ..api_provider import (
+        sanitize_url_preserving_non_secret_query,
+        sanitize_url_without_credentials,
+    )
+
+    sanitize_url = (
+        sanitize_url_preserving_non_secret_query
+        if preserve_non_secret_query
+        else sanitize_url_without_credentials
+    )
+    if isinstance(model_args, Mapping):
+        raw_url = model_args.get("base_url")
+        if isinstance(raw_url, str):
+            clean_url = sanitize_url(raw_url)
+            if clean_url != raw_url:
+                return {**model_args, "base_url": clean_url}
+        return model_args
+    if not isinstance(model_args, str):
+        return model_args
+    text = model_args.strip()
+    if not text:
+        return model_args
+    if text.startswith("{"):
+        try:
+            parsed = json.loads(text)
+        except (json.JSONDecodeError, RecursionError):
+            return model_args
+        if isinstance(parsed, Mapping) and isinstance(parsed.get("base_url"), str):
+            raw_url = parsed["base_url"]
+            clean_url = sanitize_url(raw_url)
+            if clean_url != raw_url:
+                updated = dict(parsed)
+                updated["base_url"] = clean_url
+                return json.dumps(updated, ensure_ascii=False, sort_keys=True)
+        return model_args
+    from ..vllm_determinism import _split_model_args_string
+
+    parts = _split_model_args_string(text)
+    new_parts: list[str] = []
+    changed = False
+    for part in parts:
+        if "=" in part:
+            k, raw_v = part.split("=", 1)
+            if k.strip() == "base_url":
+                stripped_v = raw_v.strip()
+                quote = ""
+                inner = stripped_v
+                if len(stripped_v) >= 2 and stripped_v[0] == stripped_v[-1] and stripped_v[0] in ("'", '"'):
+                    quote = stripped_v[0]
+                    inner = stripped_v[1:-1]
+                clean_url = sanitize_url(inner)
+                if clean_url != inner:
+                    changed = True
+                    new_parts.append(f"{k}={quote}{clean_url}{quote}")
+                    continue
+        new_parts.append(part)
+    return ",".join(new_parts) if changed else model_args
+
+
+def _scrub_lm_eval_results_record(
+    raw: Any,
+    *,
+    env: Mapping[str, str] | None = None,
+    extra_secrets: Sequence[str] = (),
+) -> tuple[Any, bool]:
+    """Scrub credential-bearing `base_url` and provider secrets from an lm-eval results JSON object (#1504)."""
+    from ..api_provider import sanitize_secret_text, sanitize_url_without_credentials
+
+    changed = False
+
+    def _walk(node: Any) -> Any:
+        nonlocal changed
+        if isinstance(node, Mapping):
+            out: dict[Any, Any] = {}
+            for k, v in node.items():
+                if isinstance(k, str):
+                    out_k: Any = sanitize_secret_text(k, environ=env, extra_secrets=extra_secrets)
+                    if out_k != k:
+                        changed = True
+                else:
+                    out_k = k
+                val = v
+                if k == "model_args":
+                    cleaned_ma = _sanitize_lm_eval_model_args_base_url(val)
+                    if cleaned_ma != val:
+                        changed = True
+                        val = cleaned_ma
+                elif k == "base_url" and isinstance(val, str):
+                    cleaned_url = sanitize_url_without_credentials(val)
+                    if cleaned_url != val:
+                        changed = True
+                        val = cleaned_url
+                out[out_k] = _walk(val)
+            return out
+        if isinstance(node, (list, tuple)):
+            return [_walk(item) for item in node]
+        if isinstance(node, str):
+            cleaned_s = sanitize_secret_text(node, environ=env, extra_secrets=extra_secrets)
+            if cleaned_s != node:
+                changed = True
+            return cleaned_s
+        return node
+
+    return _walk(raw), changed
+
+
+def _scrub_lm_eval_raw_results_file(
+    path: Path,
+    raw: Any,
+    *,
+    env: Mapping[str, str] | None = None,
+    extra_secrets: Sequence[str] = (),
+) -> bool:
+    """Sanitize credential-bearing `base_url` and provider secrets in persisted lm-eval results JSON (#1504)."""
+    if not isinstance(raw, dict):
+        return False
+    scrubbed, changed = _scrub_lm_eval_results_record(raw, env=env, extra_secrets=extra_secrets)
+    if changed:
+        raw.clear()
+        raw.update(scrubbed)
+        _atomic_write_text(path, json.dumps(raw, ensure_ascii=False, indent=2) + "\n")
+        return True
+    return False
+
+
+def _scrub_newly_written_lm_eval_results(
+    root_dir: Path,
+    before: Mapping[Path, tuple[int, int, str]],
+    *,
+    env: Mapping[str, str] | None = None,
+    extra_secrets: Sequence[str] = (),
+) -> tuple[list[Path], list[Path]]:
+    """Scrub all newly written/modified lm-eval results JSON files under `root_dir` (#1504).
+
+    Leaves untouched pre-existing files (matching `before`) and symlinks / out-of-root paths intact.
+    For each newly written/modified results file:
+    - Loads JSON and scrubs credential-bearing `base_url` and provider/URL secrets in place via
+      `_atomic_write_text` (preserving file permissions).
+    - Fails closed by unlinking files that are unreadable, non-UTF-8, truncated/malformed JSON,
+      non-object JSON, or cannot be atomically rewritten, so credentials cannot survive on disk.
+
+    Returns `(written_valid_paths, removed_malformed_paths)`.
+    """
+    import hashlib
+
+    root = Path(root_dir)
+    if not root.is_dir() or root.is_symlink():
+        return [], []
+    try:
+        root_resolved = root.resolve()
+    except OSError:
+        return [], []
+
+    before_lookup: dict[Path, tuple[int, int, str]] = {}
+    for prev_path, prev_sig in before.items():
+        p = Path(prev_path)
+        before_lookup[p] = prev_sig
+        try:
+            before_lookup[p.resolve()] = prev_sig
+        except OSError:
+            pass
+
+    def _is_contained_non_symlink(candidate: Path) -> bool:
+        try:
+            rel = candidate.relative_to(root)
+        except ValueError:
+            return False
+        cur = root
+        for part in rel.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                return False
+        try:
+            return candidate.resolve().is_relative_to(root_resolved)
+        except OSError:
+            return False
+
+    written_valid: list[Path] = []
+    removed_malformed: list[Path] = []
+
+    def _fail_closed_remove(candidate: Path) -> None:
+        try:
+            candidate.unlink(missing_ok=True)
+        except OSError:
+            pass
+        removed_malformed.append(candidate)
+
+    for path in sorted(root.rglob("*results*.json")):
+        if not _is_contained_non_symlink(path):
+            continue
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            _fail_closed_remove(path)
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+
+        prev_sig = before_lookup.get(path)
+        if prev_sig is None:
+            try:
+                prev_sig = before_lookup.get(path.resolve())
+            except OSError:
+                prev_sig = None
+
+        if prev_sig is not None and (st.st_mtime_ns, st.st_size) == (prev_sig[0], prev_sig[1]):
+            try:
+                digest = hashlib.sha256()
+                with open(path, "rb") as fh:
+                    for chunk in iter(lambda: fh.read(1 << 20), b""):
+                        digest.update(chunk)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                _fail_closed_remove(path)
+                continue
+            if (st.st_mtime_ns, st.st_size, digest.hexdigest()) == prev_sig:
+                continue
+
+        try:
+            raw_text = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            continue
+        except (UnicodeDecodeError, OSError):
+            _fail_closed_remove(path)
+            continue
+
+        try:
+            raw = json.loads(raw_text)
+        except (json.JSONDecodeError, RecursionError):
+            _fail_closed_remove(path)
+            continue
+        if not isinstance(raw, dict):
+            _fail_closed_remove(path)
+            continue
+
+        try:
+            scrubbed, changed = _scrub_lm_eval_results_record(
+                raw,
+                env=env,
+                extra_secrets=extra_secrets,
+            )
+        except RecursionError:
+            _fail_closed_remove(path)
+            continue
+
+        if changed:
+            try:
+                _atomic_write_text(
+                    path,
+                    json.dumps(scrubbed, ensure_ascii=False, indent=2) + "\n",
+                )
+            except OSError:
+                _fail_closed_remove(path)
+                continue
+        written_valid.append(path)
+
+    return written_valid, removed_malformed
+
+
+def _assert_no_provider_secrets_in_live_lm_eval(
+    payload: Sequence[str] | Mapping[str, Any],
+    *,
+    environ: Mapping[str, str] | None = None,
+    owned_model_args_flag_idx: int | None = None,
+    extra_secrets: Sequence[str] = (),
+) -> None:
+    """Guard a live provider lm-eval command or worker spec before launch (#914, #1504).
+
+    Enforces two invariants:
+    A. Active provider API keys from `environ` (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`) must never appear
+       anywhere in the raw command or worker spec.
+    B. After sanitizing ONLY the intentional `base_url` value inside the owned `model_args` / `--model_args`
+       slot (leaving `--extra_args` and every other key/token untouched), the sanitized representation must
+       pass `assert_no_secrets_in_record(..., environ=environ, extra_secrets=extra_secrets)`.
+    """
+    from ..api_provider import assert_no_secrets_in_record
+
+    _assert_no_env_provider_keys(payload, environ=environ)
+
+    if isinstance(payload, Mapping):
+        sanitized_spec: dict[str, Any] = dict(payload)
+        for key in ("model_args", "effective_model_args"):
+            if key in sanitized_spec:
+                sanitized_spec[key] = _sanitize_lm_eval_model_args_base_url(sanitized_spec[key])
+        raw_base_argv = sanitized_spec.get("lm_eval_base_argv")
+        if isinstance(raw_base_argv, (list, tuple)):
+            argv_copy = list(raw_base_argv)
+            if (
+                owned_model_args_flag_idx is not None
+                and 0 <= owned_model_args_flag_idx
+                and owned_model_args_flag_idx + 1 < len(argv_copy)
+                and argv_copy[owned_model_args_flag_idx] == "--model_args"
+            ):
+                argv_copy[owned_model_args_flag_idx + 1] = _sanitize_lm_eval_model_args_base_url(
+                    argv_copy[owned_model_args_flag_idx + 1]
+                )
+            sanitized_spec["lm_eval_base_argv"] = argv_copy
+        assert_no_secrets_in_record(sanitized_spec, environ=environ, extra_secrets=extra_secrets)
+        return
+
+    sanitized_cmd = list(payload)
+    if (
+        owned_model_args_flag_idx is not None
+        and 0 <= owned_model_args_flag_idx
+        and owned_model_args_flag_idx + 1 < len(sanitized_cmd)
+        and sanitized_cmd[owned_model_args_flag_idx] == "--model_args"
+    ):
+        sanitized_cmd[owned_model_args_flag_idx + 1] = _sanitize_lm_eval_model_args_base_url(
+            sanitized_cmd[owned_model_args_flag_idx + 1]
+        )
+    assert_no_secrets_in_record(sanitized_cmd, environ=environ, extra_secrets=extra_secrets)
+
+
+def _assert_no_provider_secrets_in_live_command(
+    cmd: Sequence[str],
+    *,
+    environ: Mapping[str, str] | None = None,
+    owned_prefix_len: int | None = None,
+    model_endpoint: str | None = None,
+    judge: Any = None,
+    agent_kwargs: Mapping[str, Any] | None = None,
+    extra_secrets: Sequence[str] = (),
+    raw_guard_inputs: Mapping[str, Any] | None = None,
+) -> None:
+    """Guard a live provider agentic command before launch (#914, #1504).
+
+    Enforces two invariants without weakening `assert_no_secrets_in_record` for persisted records:
+    A. Active provider API keys from `environ` (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`) must never appear
+       anywhere in the raw live command or live inputs (even inside endpoint URLs, judge configs, or kwargs).
+    B. After sanitizing ONLY the intentional live endpoint, judge, and `--agent-kwarg` slots constructed by
+       `run_agentic` (never touching `--harness-args` or any other token), the sanitized command must pass
+       `assert_no_secrets_in_record(sanitized_cmd, environ=environ)`.
+    """
+    from ..api_provider import (
+        assert_no_secrets_in_record,
+        sanitize_judge_record,
+        sanitize_url_without_credentials,
+    )
+
+    _assert_no_env_provider_keys(cmd, environ=environ)
+    if raw_guard_inputs is not None:
+        _assert_no_env_provider_keys(raw_guard_inputs, environ=environ)
+
+    tokens = list(cmd)
+    limit = len(tokens) if owned_prefix_len is None else min(max(int(owned_prefix_len), 0), len(tokens))
+
+    live_ep = model_endpoint if isinstance(model_endpoint, str) and model_endpoint else None
+    safe_ep = sanitize_url_without_credentials(live_ep) if live_ep is not None else None
+
+    expected_judge_json = json.dumps(judge, ensure_ascii=False, sort_keys=True) if judge else None
+    sanitized_judge_json = (
+        json.dumps(
+            sanitize_judge_record(judge, extra_secrets=extra_secrets),
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        if judge
+        else None
+    )
+
+    expected_agent_kwargs: dict[str, str] = {}
+    if isinstance(agent_kwargs, Mapping) and agent_kwargs:
+        for key, value in agent_kwargs.items():
+            rendered = json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list)) else value
+            raw_pair = f"{key}={rendered}"
+            sanitized_entry = sanitize_judge_record(
+                {key: value},
+                extra_secrets=extra_secrets,
+                preserve_non_secret_query=True,
+            )
+            sanitized_val = next(iter(sanitized_entry.values()))
+            sanitized_rendered = (
+                json.dumps(sanitized_val, ensure_ascii=False)
+                if isinstance(sanitized_val, (dict, list))
+                else sanitized_val
+            )
+            expected_agent_kwargs[raw_pair] = f"{key}={sanitized_rendered}"
+
+    sanitized_cmd = list(tokens)
+    endpoint_flags = ("--api-url", "--base-url", "--endpoint")
+    judge_flags = ("--judge", "--judge-model-args")
+    idx = 0
+    while idx < limit:
+        tok = sanitized_cmd[idx]
+        if tok in endpoint_flags and idx + 1 < limit:
+            if live_ep is not None and sanitized_cmd[idx + 1] == live_ep and safe_ep is not None:
+                sanitized_cmd[idx + 1] = safe_ep
+            idx += 2
+            continue
+        if any(tok.startswith(f"{flag}=") for flag in endpoint_flags):
+            flag, val = tok.split("=", 1)
+            if live_ep is not None and val == live_ep and safe_ep is not None:
+                sanitized_cmd[idx] = f"{flag}={safe_ep}"
+            idx += 1
+            continue
+        if tok in judge_flags and idx + 1 < limit:
+            val = sanitized_cmd[idx + 1]
+            if sanitized_judge_json is not None and val == expected_judge_json:
+                sanitized_cmd[idx + 1] = sanitized_judge_json
+            elif isinstance(judge, str) and val == judge:
+                sanitized_cmd[idx + 1] = sanitize_judge_record(judge, extra_secrets=extra_secrets)
+            idx += 2
+            continue
+        if any(tok.startswith(f"{flag}=") for flag in judge_flags):
+            flag, val = tok.split("=", 1)
+            if sanitized_judge_json is not None and val == expected_judge_json:
+                sanitized_cmd[idx] = f"{flag}={sanitized_judge_json}"
+            elif isinstance(judge, str) and val == judge:
+                sanitized_cmd[idx] = f"{flag}={sanitize_judge_record(judge, extra_secrets=extra_secrets)}"
+            idx += 1
+            continue
+        if tok == "--agent-kwarg" and idx + 1 < limit:
+            val = sanitized_cmd[idx + 1]
+            if val in expected_agent_kwargs:
+                sanitized_cmd[idx + 1] = expected_agent_kwargs[val]
+            idx += 2
+            continue
+        if tok.startswith("--agent-kwarg="):
+            val = tok.split("=", 1)[1]
+            if val in expected_agent_kwargs:
+                sanitized_cmd[idx] = f"--agent-kwarg={expected_agent_kwargs[val]}"
+            idx += 1
+            continue
+        idx += 1
+
+    assert_no_secrets_in_record(sanitized_cmd, environ=environ, extra_secrets=extra_secrets)
+
+
 def build_normalized_lm_eval_record(
     *,
     raw: Mapping[str, Any],
@@ -603,6 +1105,8 @@ def build_normalized_lm_eval_record(
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Construct the canonical `normalized.json` dict for one lm-eval execution."""
+    safe_model_args = _sanitize_lm_eval_model_args_base_url(model_args)
+    base_url_secrets = _extract_lm_eval_model_args_base_url_secrets(model_args)
     results = raw.get("results", raw)
     normalized: dict[str, Any] = {
         "lm_eval_version": lm_eval_version,
@@ -611,7 +1115,7 @@ def build_normalized_lm_eval_record(
         # The path the harness loaded through is part of the measurement, so the record names it rather than
         # leaving the reader to infer it from the command it did not keep (issue #125, PR #127 review round 1).
         "model_backend": model_backend,
-        "model_args": model_args,
+        "model_args": safe_model_args,
         "prompt_format": prompt_format,
         # The commit the harness loaded the model at, so a base scored at another commit is not read as the base
         # the edit was made from (issue #280).
@@ -662,7 +1166,7 @@ def build_normalized_lm_eval_record(
         resp_model = extract_response_model_id(raw)
         if resp_model is not None:
             normalized["response_model"] = resp_model
-        assert_no_secrets_in_record(normalized, environ=env)
+        assert_no_secrets_in_record(normalized, environ=env, extra_secrets=base_url_secrets)
         if api_fail["all_failed"]:
             raise RuntimeError(api_fail["reason"] or "all lm_eval items failed due to API errors (issue #914)")
     if eval_profile is not None:
@@ -790,11 +1294,16 @@ def _raise_lm_eval_subprocess_failure(
     *,
     provider: str | None,
     env: Mapping[str, str] | None,
+    extra_secrets: Sequence[str] = (),
 ) -> None:
     if provider is not None:
         from ..api_provider import classify_api_failures, sanitize_secret_text
 
-        safe_stderr = sanitize_secret_text((getattr(proc, "stderr", "") or "")[-4000:], environ=env)
+        safe_stderr = sanitize_secret_text(
+            (getattr(proc, "stderr", "") or "")[-4000:],
+            environ=env,
+            extra_secrets=extra_secrets,
+        )
         api_fail = classify_api_failures(
             stderr=getattr(proc, "stderr", "") or "",
             stdout=getattr(proc, "stdout", "") or "",
@@ -806,7 +1315,12 @@ def _raise_lm_eval_subprocess_failure(
                 f"exit {proc.returncode}):\n{safe_stderr}"
             )
         raise RuntimeError(f"lm_eval failed (exit {proc.returncode}):\n{safe_stderr}")
-    raise RuntimeError(f"lm_eval failed (exit {proc.returncode}):\n{(getattr(proc, 'stderr', '') or '')[-4000:]}")
+    stderr_tail = (getattr(proc, "stderr", "") or "")[-4000:]
+    if extra_secrets:
+        from ..api_provider import sanitize_secret_text
+
+        stderr_tail = sanitize_secret_text(stderr_tail, environ=env, extra_secrets=extra_secrets)
+    raise RuntimeError(f"lm_eval failed (exit {proc.returncode}):\n{stderr_tail}")
 
 
 _GPT_OSS_OFFICIAL_EFFORT_LEVELS: frozenset[str] = frozenset({"low", "medium", "high"})
@@ -1082,6 +1596,11 @@ def run_lm_eval(
     env = dict(extra_env) if extra_env is not None else None
     if visible_card is not None:
         env = {**(os.environ if env is None else env), "CUDA_VISIBLE_DEVICES": str(visible_card)}
+    base_url_secrets = list(dict.fromkeys([
+        *_extract_lm_eval_model_args_base_url_secrets(model_args),
+        *_extract_lm_eval_model_args_base_url_secrets(effective_model_args or base_model_args),
+    ]))
+    base_argv_model_args_flag_idx = base_argv.index("--model_args")
 
     use_task_checkpoints = bool((task_checkpoints or resume) and (provider is None or resume))
     if not use_task_checkpoints:
@@ -1098,15 +1617,32 @@ def run_lm_eval(
         before = results_files(out_dir)
         logs_before = results_files(out_dir, "samples_*.jsonl")
         if provider is not None:
-            from ..api_provider import assert_no_secrets_in_record
-
-            assert_no_secrets_in_record(cmd, environ=env)
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, env=env)
+            _assert_no_provider_secrets_in_live_lm_eval(
+                cmd,
+                environ=env,
+                owned_model_args_flag_idx=3 + base_argv_model_args_flag_idx,
+                extra_secrets=base_url_secrets,
+            )
+        written: list[Path] = []
+        removed_malformed: list[Path] = []
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False, env=env)
+        finally:
+            written, removed_malformed = _scrub_newly_written_lm_eval_results(
+                out_dir,
+                before,
+                env=env,
+                extra_secrets=base_url_secrets,
+            )
         if proc.returncode != 0:
-            _raise_lm_eval_subprocess_failure(proc, provider=provider, env=env)
-
+            _raise_lm_eval_subprocess_failure(
+                proc, provider=provider, env=env, extra_secrets=base_url_secrets,
+            )
+        if removed_malformed:
+            raise RuntimeError(
+                _format_malformed_retained_config_error("lm_eval", removed_malformed, out_dir)
+            )
         # lm_eval writes <output_path>/<model>/lm_eval_results_<timestamp>.json.
-        written = [path for path, mtime in results_files(out_dir).items() if before.get(path) != mtime]
         if not written:
             raise FileNotFoundError(
                 f"lm_eval wrote no results JSON under {out_dir} on this call; results an earlier "
@@ -1204,7 +1740,10 @@ def run_lm_eval(
                     gen_kwargs=canonical_gen_kw,
                     batch_size=batch_size,
                     model_backend=eff_backend,
-                    model_args=effective_model_args or base_model_args,
+                    model_args=_sanitize_lm_eval_model_args_base_url(
+                        effective_model_args or base_model_args,
+                        preserve_non_secret_query=True,
+                    ),
                     device=device,
                     apply_chat_template=(prompt_format == "chat_template"),
                     chat_template_kwargs=effective_ct_kwargs,
@@ -1390,16 +1929,34 @@ def run_lm_eval(
                 "--log_samples",
             ]
             if provider is not None:
-                from ..api_provider import assert_no_secrets_in_record
-
-                assert_no_secrets_in_record(cmd, environ=env)
+                _assert_no_provider_secrets_in_live_lm_eval(
+                    cmd,
+                    environ=env,
+                    owned_model_args_flag_idx=3 + base_argv_model_args_flag_idx,
+                    extra_secrets=base_url_secrets,
+                )
             before = results_files(tdir)
             logs_before = results_files(tdir, "samples_*.jsonl")
             worker_invocations = 1
-            proc = _run_managed_subprocess(cmd, env=env)
+            written: list[Path] = []
+            removed_malformed: list[Path] = []
+            try:
+                proc = _run_managed_subprocess(cmd, env=env)
+            finally:
+                written, removed_malformed = _scrub_newly_written_lm_eval_results(
+                    tdir,
+                    before,
+                    env=env,
+                    extra_secrets=base_url_secrets,
+                )
             if proc.returncode != 0:
-                _raise_lm_eval_subprocess_failure(proc, provider=provider, env=env)
-            written = [path for path, mtime in results_files(tdir).items() if before.get(path) != mtime]
+                _raise_lm_eval_subprocess_failure(
+                    proc, provider=provider, env=env, extra_secrets=base_url_secrets,
+                )
+            if removed_malformed:
+                raise RuntimeError(
+                    _format_malformed_retained_config_error("lm_eval", removed_malformed, tdir)
+                )
             if not written:
                 raise FileNotFoundError(
                     f"lm_eval wrote no results JSON under {tdir} for task {task_name!r} (issue #175, #1431)"
@@ -1496,9 +2053,12 @@ def run_lm_eval(
                 ],
             }
             if provider is not None:
-                from ..api_provider import assert_no_secrets_in_record
-
-                assert_no_secrets_in_record(worker_spec, environ=env)
+                _assert_no_provider_secrets_in_live_lm_eval(
+                    worker_spec,
+                    environ=env,
+                    owned_model_args_flag_idx=base_argv_model_args_flag_idx,
+                    extra_secrets=base_url_secrets,
+                )
             # Write temporary worker spec in system temp dir (never inside eval/capability/) so SIGKILL cannot
             # leave internal spec JSONs inside publishable run directories (issue #1431).
             with tempfile.NamedTemporaryFile(
@@ -1508,12 +2068,39 @@ def run_lm_eval(
             manifest_mod.write_json(spec_path, worker_spec, ensure_ascii=False, indent=2)
             worker_cmd = [sys.executable, "-m", "ablator.evaluate.lm_eval_worker", "--spec", str(spec_path)]
             worker_invocations = 1
+            should_scrub_worker = bool(provider is not None or base_url_secrets)
+            before_by_task: dict[str, dict[Path, tuple[int, int, str]]] = (
+                {
+                    t: (results_files(dirs_by_task[t]) if dirs_by_task[t].is_dir() else {})
+                    for t in pending_tasks
+                }
+                if should_scrub_worker
+                else {}
+            )
+            removed_malformed_worker: list[Path] = []
             try:
                 proc = _run_managed_subprocess(worker_cmd, env=env)
             finally:
                 spec_path.unlink(missing_ok=True)
+                if should_scrub_worker:
+                    for t in pending_tasks:
+                        _, t_removed = _scrub_newly_written_lm_eval_results(
+                            dirs_by_task[t],
+                            before_by_task.get(t, {}),
+                            env=env,
+                            extra_secrets=base_url_secrets,
+                        )
+                        removed_malformed_worker.extend(t_removed)
             if proc.returncode != 0:
-                _raise_lm_eval_subprocess_failure(proc, provider=provider, env=env)
+                _raise_lm_eval_subprocess_failure(
+                    proc, provider=provider, env=env, extra_secrets=base_url_secrets,
+                )
+            if removed_malformed_worker:
+                raise RuntimeError(
+                    _format_malformed_retained_config_error(
+                        "lm_eval_worker", removed_malformed_worker, out_dir,
+                    )
+                )
 
             # Verify every pending task produced a complete, valid on-disk result (fail-closed).
             for task_name in pending_tasks:
@@ -1922,14 +2509,47 @@ def full_time_estimate(elapsed: float, read: dict[str, float], drawn: dict, popu
                                              "estimate"}
 
 
+def _extract_agent_kwargs_secrets(agent_kwargs: Mapping[str, Any] | None) -> list[str]:
+    """Extract secret values from both raw and Harbor-parsed `--agent-kwarg` mappings (#1504)."""
+    if not isinstance(agent_kwargs, Mapping) or not agent_kwargs:
+        return []
+    from ..api_provider import extract_secret_values_from_judge
+
+    parsed = {key: harbor_kwarg_value(val) for key, val in agent_kwargs.items()}
+    return list(dict.fromkeys([
+        *extract_secret_values_from_judge(agent_kwargs),
+        *extract_secret_values_from_judge(parsed),
+    ]))
+
+
 def harbor_call_conditions(model_endpoint: str, model_name: str | None, agent: dict[str, Any] | None,
                            environment: dict[str, Any] | None, n_attempts: int | None, n_concurrent: int | None,
                            agent_kwargs: dict[str, Any] | None,
                            eval_profile: dict[str, Any] | None = None) -> dict[str, Any]:
     """What a call asked harbor for, as one value a resume is compared with exactly (PR #906 review round 8)."""
-    out: dict[str, Any] = {"endpoint": model_endpoint, "model": model_name, "agent": (agent or {}).get("name"),
+    from ..api_provider import (
+        extract_url_credentials,
+        sanitize_judge_record,
+        sanitize_url_preserving_non_secret_query,
+    )
+
+    safe_endpoint = (
+        sanitize_url_preserving_non_secret_query(model_endpoint)
+        if isinstance(model_endpoint, str)
+        else model_endpoint
+    )
+    cond_extra_secrets = list(dict.fromkeys([
+        *(extract_url_credentials(model_endpoint) if isinstance(model_endpoint, str) else ()),
+        *_extract_agent_kwargs_secrets(agent_kwargs),
+    ]))
+    safe_agent_kwargs = sanitize_judge_record(
+        dict(sorted((agent_kwargs or {}).items())),
+        extra_secrets=cond_extra_secrets,
+        preserve_non_secret_query=True,
+    )
+    out: dict[str, Any] = {"endpoint": safe_endpoint, "model": model_name, "agent": (agent or {}).get("name"),
                            "environment": (environment or {}).get("type"), "trials_per_task": n_attempts,
-                           "trials_at_once": n_concurrent, "agent_kwargs": dict(sorted((agent_kwargs or {}).items()))}
+                           "trials_at_once": n_concurrent, "agent_kwargs": safe_agent_kwargs}
     if eval_profile is not None:
         from ..eval_profile import canonical_eval_profile
 
@@ -1937,14 +2557,16 @@ def harbor_call_conditions(model_endpoint: str, model_name: str | None, agent: d
     return out
 
 
-def harbor_kwarg_value(text: str) -> Any:
+def harbor_kwarg_value(text: Any) -> Any:
     """An `--agent-kwarg` value as harbor 0.28 reads it into the job's config: JSON, then the Python literals
     True/False/None, else the text (`parse_kwargs` in `harbor/cli/utils.py`), so a value is compared with the one the
     config holds the way harbor wrote it (issue #905)."""
-    text = str(text).strip()
+    if not isinstance(text, str):
+        return text
+    text = text.strip()
     try:
         return json.loads(text)
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, RecursionError):
         return {"True": True, "False": False, "None": None}.get(text, text)
 
 
@@ -1967,6 +2589,43 @@ def harbor_resume_mismatches(config: dict, *, model_endpoint: str, model_name: s
     job_environment = config.get("environment") if isinstance(config.get("environment"), dict) else {}
     job_samples = config.get("n_samples", config.get("n_attempts", HARBOR_CONFIG_DEFAULTS["n_samples"]))
     job_concurrent = config.get("n_concurrent_trials", HARBOR_CONFIG_DEFAULTS["n_concurrent_trials"])
+    from ..api_provider import (
+        extract_secret_values_from_judge,
+        extract_url_credentials,
+        sanitize_judge_record,
+        sanitize_url_preserving_non_secret_query,
+    )
+
+    job_base_url = job_agent.get("base_url")
+    safe_job_url = (
+        sanitize_url_preserving_non_secret_query(job_base_url)
+        if isinstance(job_base_url, str)
+        else job_base_url
+    )
+    safe_call_url = (
+        sanitize_url_preserving_non_secret_query(model_endpoint)
+        if isinstance(model_endpoint, str)
+        else model_endpoint
+    )
+    raw_job_kwargs = job_agent.get("kwargs") or {}
+    parsed_call_kwargs = {key: harbor_kwarg_value(value) for key, value in (agent_kwargs or {}).items()}
+    kwarg_extra_secrets = list(dict.fromkeys([
+        *(extract_url_credentials(job_base_url) if isinstance(job_base_url, str) else ()),
+        *(extract_url_credentials(model_endpoint) if isinstance(model_endpoint, str) else ()),
+        *extract_secret_values_from_judge(raw_job_kwargs),
+        *extract_secret_values_from_judge(agent_kwargs),
+        *extract_secret_values_from_judge(parsed_call_kwargs),
+    ]))
+    safe_job_kwargs = sanitize_judge_record(
+        raw_job_kwargs,
+        extra_secrets=kwarg_extra_secrets,
+        preserve_non_secret_query=True,
+    )
+    safe_call_kwargs = sanitize_judge_record(
+        parsed_call_kwargs,
+        extra_secrets=kwarg_extra_secrets,
+        preserve_non_secret_query=True,
+    )
     asked: list[tuple[str, Any, Any]] = [
         ("agents", len(agents), 1),
         ("dataset", dataset.get("name") if len(datasets) == 1 else [d.get("name") for d in datasets],
@@ -1980,9 +2639,8 @@ def harbor_resume_mismatches(config: dict, *, model_endpoint: str, model_name: s
         ("tasks excluded", dataset.get("exclude_task_names") or None, None),
         ("tasks counted", dataset.get("n_tasks"), None),
         ("model", job_agent.get("model_name"), model_name),
-        ("endpoint", job_agent.get("base_url"), model_endpoint),
-        ("agent kwargs", job_agent.get("kwargs") or {},
-         {key: harbor_kwarg_value(value) for key, value in (agent_kwargs or {}).items()}),
+        ("endpoint", safe_job_url, safe_call_url),
+        ("agent kwargs", safe_job_kwargs, safe_call_kwargs),
     ]
     if model_name:
         asked.append(("API format", job_agent.get("model_api_format"), api_format or HARBOR_API_FORMAT))
@@ -2248,6 +2906,817 @@ def run_letting_harbor_stop(cmd: list[str], *, grace: float = HARBOR_STOP_GRACE_
     return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 
+def _atomic_write_text(path: Path, content: str, *, mode: int | None = None) -> None:
+    target_mode = mode
+    if target_mode is None:
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            st = None
+        if st is not None and not stat.S_ISLNK(st.st_mode):
+            target_mode = stat.S_IMODE(st.st_mode)
+    tmp = path.with_name(f".{path.name}.scrub.{os.urandom(4).hex()}")
+    try:
+        if target_mode is not None:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                fh = os.fdopen(fd, "w", encoding="utf-8")
+            except BaseException:
+                os.close(fd)
+                raise
+            with fh:
+                fh.write(content)
+                fh.flush()
+                os.fchmod(fh.fileno(), target_mode)
+        else:
+            tmp.write_text(content, encoding="utf-8")
+        tmp.replace(path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _path_still_exists(path: Path) -> bool:
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def _format_malformed_retained_config_error(
+    runner: str,
+    malformed_paths: Sequence[Path],
+    base_dir: Path,
+    *,
+    repeat_context: str | None = None,
+) -> str:
+    """Build a fail-closed error naming only safe relative paths of malformed retained configs (#1504)."""
+    base_resolved = base_dir.resolve()
+
+    def _safe_rel(p: Path) -> str:
+        try:
+            return p.relative_to(base_dir).as_posix()
+        except ValueError:
+            try:
+                return p.resolve().relative_to(base_resolved).as_posix()
+            except (OSError, ValueError):
+                return p.name
+
+    subject = f"{runner} {repeat_context}" if repeat_context else runner
+    still_present = sorted(_safe_rel(p) for p in malformed_paths if _path_still_exists(p))
+    removed = sorted(_safe_rel(p) for p in malformed_paths if not _path_still_exists(p))
+    if still_present and removed:
+        return (
+            f"{subject} left malformed/unreadable retained config/artifact file(s) that could not be "
+            f"safely scrubbed (removed: {', '.join(removed)}; could not remove: {', '.join(still_present)}) "
+            "(issue #1504)"
+        )
+    if still_present:
+        return (
+            f"{subject} left malformed/unreadable retained config/artifact file(s) that could not be "
+            f"safely scrubbed or removed: {', '.join(still_present)} (issue #1504)"
+        )
+    return (
+        f"{subject} left malformed/unreadable retained config/artifact file(s) that could not be "
+        f"safely scrubbed and were removed: {', '.join(removed)} (issue #1504)"
+    )
+
+
+_HARBOR_RESULT_CONFIG_KEYS: frozenset[str] = frozenset({
+    "config",
+    "configs",
+    "agent",
+    "agents",
+    "agent_config",
+    "job_config",
+    "trial_config",
+    "environment_config",
+    "verifier_config",
+    "judge",
+    "judges",
+    "judge_config",
+    "model_config",
+    "kwargs",
+    "agent_kwargs",
+    "model_kwargs",
+    "extra_kwargs",
+    "env",
+    "headers",
+    "http_headers",
+    "extra_headers",
+    "default_headers",
+})
+_HARBOR_RESULT_NON_CONFIG_KEYS: frozenset[str] = frozenset({
+    "verifier_result",
+    "rewards",
+    "stats",
+    "metrics",
+    "reward_stats",
+    "scores",
+})
+
+
+def _scrub_harbor_result_record(
+    record: Any,
+    *,
+    environ: Mapping[str, str] | None = None,
+    extra_secrets: Sequence[str] = (),
+) -> Any:
+    """Scrub credentials from a Harbor ``result.json`` without masking verifier rewards or stats (#1504).
+
+    Applies full credential-key masking (``sanitize_judge_record``) only inside embedded configuration
+    subtrees (e.g. ``config``, ``agent``, ``agents``, ``agent_config``, ``judge``, ``kwargs``,
+    ``agent_kwargs``, ``headers``, ``http_headers``). Outside configuration subtrees (including
+    ``verifier_result``, ``rewards``, ``stats``, ``metrics``, ``exception_info``, ``agent_result``),
+    preserves numeric/boolean values untouched while still scrubbing URLs, tokens, env API keys,
+    ``extra_secrets``, and JSON-encoded strings across both values and dict keys.
+    """
+    from ..api_provider import (
+        _FULL_URL_RE,
+        _REDACTED_PLACEHOLDER_RE,
+        _is_headers_key,
+        _malformed_json_has_secret_key,
+        _split_camel_case,
+        sanitize_judge_record,
+        sanitize_secret_text,
+        sanitize_url_preserving_non_secret_query,
+    )
+
+    def _norm_key(key: str) -> str:
+        return _split_camel_case(str(key or "").strip()).lower().replace("-", "_")
+
+    def _is_config_subtree_key(key: str, norm: str) -> bool:
+        if not norm:
+            return False
+        return (
+            norm in _HARBOR_RESULT_CONFIG_KEYS
+            or norm.endswith("_config")
+            or norm.endswith("_kwargs")
+            or _is_headers_key(key)
+        )
+
+    def _scrub_text(text: str, *, parse_json: bool, in_non_config: bool) -> str:
+        stripped = text.strip()
+        if _REDACTED_PLACEHOLDER_RE.fullmatch(stripped):
+            return text
+        if _FULL_URL_RE.match(stripped):
+            cleaned_url = sanitize_url_preserving_non_secret_query(stripped)
+            return sanitize_secret_text(cleaned_url, environ=environ, extra_secrets=extra_secrets)
+        if parse_json and stripped.startswith(("{", "[")):
+            try:
+                parsed = json.loads(stripped)
+                if isinstance(parsed, (dict, list)):
+                    scrubbed_parsed = _walk(parsed, in_non_config=in_non_config)
+                    if scrubbed_parsed != parsed:
+                        return json.dumps(scrubbed_parsed, ensure_ascii=False, sort_keys=True)
+            except RecursionError:
+                return "[REDACTED]"
+            except json.JSONDecodeError:
+                if _malformed_json_has_secret_key(stripped, ignore_pass=in_non_config):
+                    return "[REDACTED]"
+        return sanitize_secret_text(text, environ=environ, extra_secrets=extra_secrets)
+
+    def _walk(node: Any, *, in_non_config: bool) -> Any:
+        if node is None:
+            return None
+        if isinstance(node, Mapping):
+            out: dict[Any, Any] = {}
+            for k, v in node.items():
+                key_str = str(k)
+                out_key: Any = (
+                    _scrub_text(k, parse_json=False, in_non_config=in_non_config)
+                    if isinstance(k, str)
+                    else k
+                )
+                norm = _norm_key(key_str)
+                if not in_non_config and _is_config_subtree_key(key_str, norm):
+                    if _is_headers_key(key_str):
+                        scrubbed_pair = sanitize_judge_record(
+                            {key_str: v},
+                            environ=environ,
+                            extra_secrets=extra_secrets,
+                            preserve_non_secret_query=True,
+                        )
+                        out[out_key] = next(iter(scrubbed_pair.values()))
+                    else:
+                        out[out_key] = sanitize_judge_record(
+                            v,
+                            environ=environ,
+                            extra_secrets=extra_secrets,
+                            preserve_non_secret_query=True,
+                        )
+                else:
+                    child_non_config = in_non_config or (norm in _HARBOR_RESULT_NON_CONFIG_KEYS)
+                    out[out_key] = _walk(v, in_non_config=child_non_config)
+            return out
+        if isinstance(node, (list, tuple)):
+            return [_walk(item, in_non_config=in_non_config) for item in node]
+        if isinstance(node, str):
+            return _scrub_text(node, parse_json=True, in_non_config=in_non_config)
+        return node
+
+    return _walk(record, in_non_config=False)
+
+
+def _scrub_retained_config_file(
+    path: Path,
+    *,
+    environ: Mapping[str, str] | None = None,
+    extra_secrets: Sequence[str] = (),
+    harbor_result: bool | None = None,
+) -> Literal["unchanged", "scrubbed", "removed_malformed", "unscrubbable"]:
+    """Scrub credentials in-place from one retained JSON/YAML harness artifact file (#1504).
+
+    Fails closed when a retained config/artifact cannot be decoded, parsed as structured JSON/YAML,
+    or safely rewritten: unlinks the file immediately so arbitrary credentials cannot persist on disk.
+    """
+    from ..api_provider import sanitize_judge_record
+
+    suffix = path.suffix.lower()
+    if suffix not in (".json", ".yaml", ".yml"):
+        return "unchanged"
+    if path.is_symlink() or not path.is_file():
+        return "unchanged"
+
+    def _fail_closed_remove() -> Literal["removed_malformed", "unscrubbable"]:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            return "unscrubbable" if _path_still_exists(path) else "removed_malformed"
+        return "removed_malformed"
+
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return "unchanged"
+    except (UnicodeDecodeError, OSError):
+        return _fail_closed_remove()
+
+    if suffix == ".json":
+        try:
+            data = json.loads(raw_text)
+        except (json.JSONDecodeError, RecursionError):
+            return _fail_closed_remove()
+        if not isinstance(data, (dict, list)):
+            return _fail_closed_remove()
+        use_harbor_result = (
+            harbor_result
+            if harbor_result is not None
+            else (path.name == "result.json" and path.parent.name != "configs")
+        )
+        try:
+            if use_harbor_result:
+                scrubbed = _scrub_harbor_result_record(
+                    data,
+                    environ=environ,
+                    extra_secrets=extra_secrets,
+                )
+            else:
+                scrubbed = sanitize_judge_record(
+                    data,
+                    environ=environ,
+                    extra_secrets=extra_secrets,
+                    preserve_non_secret_query=True,
+                )
+        except RecursionError:
+            return _fail_closed_remove()
+        if scrubbed != data:
+            try:
+                _atomic_write_text(path, json.dumps(scrubbed, ensure_ascii=False, indent=2))
+            except OSError:
+                return _fail_closed_remove()
+            return "scrubbed"
+        return "unchanged"
+
+    if not raw_text.strip():
+        return "unchanged"
+    try:
+        data = yaml.safe_load(raw_text)
+    except (yaml.YAMLError, RecursionError):
+        return _fail_closed_remove()
+    if not isinstance(data, (dict, list)):
+        return _fail_closed_remove()
+    scrubbed = sanitize_judge_record(
+        data,
+        environ=environ,
+        extra_secrets=extra_secrets,
+        preserve_non_secret_query=True,
+    )
+    if scrubbed != data:
+        try:
+            _atomic_write_text(
+                path,
+                yaml.safe_dump(scrubbed, sort_keys=False, allow_unicode=True),
+            )
+        except (OSError, yaml.YAMLError):
+            return _fail_closed_remove()
+        return "scrubbed"
+    return "unchanged"
+
+
+_RetainedFileSignature = tuple[int, int, int, bytes | None]
+
+
+def _retained_file_digest(path: Path) -> bytes | None:
+    try:
+        digest = hashlib.sha256()
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                digest.update(chunk)
+        return digest.digest()
+    except OSError:
+        return None
+
+
+def _retained_file_signature(path: Path) -> _RetainedFileSignature | None:
+    """Return ``(st_mtime_ns, st_size, st_ino, sha256_or_none)`` for a regular non-symlink file."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    return (st.st_mtime_ns, st.st_size, st.st_ino, _retained_file_digest(path))
+
+
+def _matches_pre_existing_file(
+    path: Path,
+    prev_sig: tuple[int, int, int] | _RetainedFileSignature,
+) -> bool:
+    """Return True only when ``path`` still matches a pre-launch regular-file snapshot."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    stat_sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+    if len(prev_sig) == 3:
+        return stat_sig == prev_sig
+    if len(prev_sig) == 4:
+        if stat_sig != prev_sig[:3]:
+            return False
+        return _retained_file_digest(path) == prev_sig[3]
+    return False
+
+
+def _collect_retained_harness_config_targets(
+    root_dir: Path,
+    *,
+    runner: str,
+    only_dirs: Sequence[Path] | None = None,
+    exclude_dir_names: Collection[str] | None = None,
+) -> list[Path]:
+    """Collect retained Harbor/EvalScope config/result file paths within ``root_dir`` (#1504)."""
+    root = Path(root_dir)
+    if not root.is_dir() or root.is_symlink():
+        return []
+    try:
+        root_resolved = root.resolve()
+    except OSError:
+        return []
+    excluded = set(exclude_dir_names) if exclude_dir_names else set()
+
+    def _is_within_root(candidate: Path) -> bool:
+        if candidate.is_symlink():
+            return False
+        try:
+            return candidate.resolve().is_relative_to(root_resolved)
+        except OSError:
+            return False
+
+    targets: list[Path] = []
+    seen_targets: set[Path] = set()
+
+    def _add_target(candidate: Path) -> None:
+        if not candidate.is_file() or not _is_within_root(candidate):
+            return
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            return
+        if resolved not in seen_targets:
+            seen_targets.add(resolved)
+            targets.append(candidate)
+
+    if runner == "harbor":
+        def _add_harbor_dir(job_dir: Path, *, include_trials: bool = True) -> None:
+            for name in ("config.json", "result.json"):
+                _add_target(job_dir / name)
+            if not include_trials:
+                return
+            try:
+                grandchildren = sorted(job_dir.iterdir())
+            except OSError:
+                grandchildren = []
+            for trial_dir in grandchildren:
+                if not trial_dir.is_dir() or not _is_within_root(trial_dir):
+                    continue
+                for name in ("config.json", "result.json"):
+                    _add_target(trial_dir / name)
+
+        if only_dirs is not None:
+            for raw_dir in only_dirs:
+                target_dir = Path(raw_dir)
+                if not target_dir.is_dir() or not _is_within_root(target_dir):
+                    continue
+                target_resolved = target_dir.resolve()
+                if target_resolved != root_resolved and target_dir.name in excluded:
+                    continue
+                _add_harbor_dir(target_dir, include_trials=(target_resolved != root_resolved))
+        else:
+            _add_harbor_dir(root, include_trials=False)
+            try:
+                children = sorted(root.iterdir())
+            except OSError:
+                children = []
+            for child in children:
+                if child.name in excluded or not child.is_dir() or not _is_within_root(child):
+                    continue
+                if not (STAMP_RE.match(child.name) or (child / "config.json").is_file()):
+                    continue
+                _add_harbor_dir(child, include_trials=True)
+    elif runner == "evalscope":
+        stack: list[tuple[Path, int]] = []
+        if only_dirs is not None:
+            for raw_dir in only_dirs:
+                target_dir = Path(raw_dir)
+                if not target_dir.is_dir() or not _is_within_root(target_dir):
+                    continue
+                target_resolved = target_dir.resolve()
+                if target_resolved != root_resolved and target_dir.name in excluded:
+                    continue
+                stack.append((target_dir, 0))
+        else:
+            stack.append((root, 0))
+        visited_dirs: set[Path] = set()
+        while stack:
+            current, depth = stack.pop()
+            try:
+                current_resolved = current.resolve()
+            except OSError:
+                continue
+            if current_resolved in visited_dirs:
+                continue
+            visited_dirs.add(current_resolved)
+            configs_dir = current / "configs"
+            if configs_dir.is_dir() and _is_within_root(configs_dir):
+                try:
+                    cfg_files = sorted(configs_dir.iterdir())
+                except OSError:
+                    cfg_files = []
+                for cfg in cfg_files:
+                    if cfg.suffix.lower() in (".yaml", ".yml", ".json"):
+                        _add_target(cfg)
+            if depth >= 3:
+                continue
+            try:
+                subdirs = sorted(current.iterdir())
+            except OSError:
+                subdirs = []
+            for sub in subdirs:
+                if current_resolved == root_resolved and sub.name in excluded:
+                    continue
+                if not sub.is_dir() or not _is_within_root(sub) or sub.name == "configs":
+                    continue
+                if (
+                    STAMP_RE.match(sub.name)
+                    or sub.name.startswith("repeat_")
+                    or sub.name.startswith("repeats_")
+                    or sub.name.startswith(".evalscope-repeats-")
+                ):
+                    stack.append((sub, depth + 1))
+
+    return targets
+
+
+def _snapshot_retained_harness_configs(
+    root_dir: Path,
+    *,
+    runner: str,
+    only_dirs: Sequence[Path] | None = None,
+    exclude_dir_names: Collection[str] | None = None,
+) -> dict[Path, _RetainedFileSignature]:
+    """Snapshot pre-launch retained config/result files so untouched historical artifacts are skipped (#1504)."""
+    snapshot: dict[Path, _RetainedFileSignature] = {}
+    for target in _collect_retained_harness_config_targets(
+        root_dir,
+        runner=runner,
+        only_dirs=only_dirs,
+        exclude_dir_names=exclude_dir_names,
+    ):
+        sig = _retained_file_signature(target)
+        if sig is None:
+            continue
+        try:
+            key = target.resolve()
+        except OSError:
+            key = target
+        snapshot[key] = sig
+    return snapshot
+
+
+def _scrub_retained_harness_configs(
+    root_dir: Path,
+    *,
+    runner: str,
+    environ: Mapping[str, str] | None = None,
+    extra_secrets: Sequence[str] = (),
+    only_dirs: Sequence[Path] | None = None,
+    exclude_dir_names: Collection[str] | None = None,
+    pre_existing_files: Mapping[Path, tuple[int, int, int] | _RetainedFileSignature] | None = None,
+) -> list[Path]:
+    """Scrub credentials from retained Harbor/EvalScope job and task config files under ``root_dir`` (#1504).
+
+    Optional scope filters restrict scrubbing to the current invocation's artifacts:
+    - ``only_dirs``: scrub only files under the given directories within ``root_dir``.
+    - ``exclude_dir_names``: skip top-level child directories under ``root_dir`` with matching names.
+    - ``pre_existing_files``: mapping of pre-launch file paths to stat (or stat+digest) signatures;
+      files whose signature is unchanged since before launch are left untouched.
+
+    Returns the list of malformed/unreadable artifact paths that failed scrubbing and were removed (or
+    could not be removed) so callers can fail closed.
+    """
+    targets = _collect_retained_harness_config_targets(
+        root_dir,
+        runner=runner,
+        only_dirs=only_dirs,
+        exclude_dir_names=exclude_dir_names,
+    )
+    pre_existing_lookup: dict[Path, tuple[int, int, int] | _RetainedFileSignature] = {}
+    if pre_existing_files:
+        for path_key, sig in pre_existing_files.items():
+            p = Path(path_key)
+            pre_existing_lookup[p] = sig
+            try:
+                pre_existing_lookup[p.resolve()] = sig
+            except OSError:
+                pass
+
+    malformed_paths: list[Path] = []
+    for target in targets:
+        if pre_existing_lookup:
+            prev_sig = pre_existing_lookup.get(target)
+            if prev_sig is None:
+                try:
+                    prev_sig = pre_existing_lookup.get(target.resolve())
+                except OSError:
+                    prev_sig = None
+            if prev_sig is not None and _matches_pre_existing_file(target, prev_sig):
+                continue
+        status = _scrub_retained_config_file(
+            target,
+            environ=environ,
+            extra_secrets=extra_secrets,
+            harbor_result=(runner == "harbor" and target.name == "result.json"),
+        )
+        if status in ("removed_malformed", "unscrubbable"):
+            malformed_paths.append(target)
+    return malformed_paths
+
+
+def _restore_harbor_resume_endpoint_credentials(
+    root_dir: Path,
+    job_dir: Path,
+    *,
+    model_endpoint: str,
+    agent_kwargs: Mapping[str, Any] | None = None,
+    environ: Mapping[str, str] | None = None,
+    extra_secrets: Sequence[str] = (),
+) -> list[Path]:
+    """Temporarily restore live endpoint and `--agent-kwarg` credentials in retained Harbor configs for resume (#1504).
+
+    Callers MUST invoke this inside a ``try ... finally`` block that runs ``_scrub_retained_harness_configs`` so
+    credentials are always removed from disk after ``harbor jobs resume`` exits or fails.
+    """
+    from ..api_provider import (
+        extract_url_credentials,
+        sanitize_judge_record,
+        sanitize_secret_text,
+        sanitize_url_preserving_non_secret_query,
+        sanitize_url_without_credentials,
+    )
+
+    live_endpoint = str(model_endpoint or "").strip()
+    parsed_kwargs = (
+        {key: harbor_kwarg_value(val) for key, val in agent_kwargs.items()}
+        if isinstance(agent_kwargs, Mapping) and agent_kwargs
+        else {}
+    )
+    endpoint_secrets = extract_url_credentials(live_endpoint) if live_endpoint else []
+    kwarg_secrets = _extract_agent_kwargs_secrets(agent_kwargs)
+    all_extra_secrets = list(dict.fromkeys([*extra_secrets, *endpoint_secrets, *kwarg_secrets]))
+
+    sanitized_preserved = sanitize_url_preserving_non_secret_query(live_endpoint) if live_endpoint else ""
+    sanitized_no_query = sanitize_url_without_credentials(live_endpoint) if live_endpoint else ""
+    scrubbed_preserved = (
+        sanitize_judge_record(
+            live_endpoint,
+            environ=environ,
+            extra_secrets=all_extra_secrets,
+            preserve_non_secret_query=True,
+        )
+        if live_endpoint
+        else ""
+    )
+    needs_endpoint_restore = bool(
+        live_endpoint
+        and (
+            live_endpoint != sanitized_preserved
+            or live_endpoint != scrubbed_preserved
+            or endpoint_secrets
+        )
+    )
+
+    restorable_kwargs: dict[str, tuple[Any, list[Any]]] = {}
+    for key, live_val in parsed_kwargs.items():
+        scrubbed_pres = next(
+            iter(
+                sanitize_judge_record(
+                    {key: live_val},
+                    environ=environ,
+                    extra_secrets=all_extra_secrets,
+                    preserve_non_secret_query=True,
+                ).values()
+            )
+        )
+        scrubbed_noq = next(
+            iter(
+                sanitize_judge_record(
+                    {key: live_val},
+                    environ=environ,
+                    extra_secrets=all_extra_secrets,
+                    preserve_non_secret_query=False,
+                ).values()
+            )
+        )
+        if scrubbed_pres != live_val or scrubbed_noq != live_val:
+            variants = [scrubbed_pres]
+            if scrubbed_noq != scrubbed_pres:
+                variants.append(scrubbed_noq)
+            restorable_kwargs[key] = (live_val, variants)
+
+    if not needs_endpoint_restore and not restorable_kwargs:
+        return []
+
+    root = Path(root_dir)
+    if not root.is_dir() or root.is_symlink():
+        return []
+    root_resolved = root.resolve()
+
+    def _is_within(candidate: Path, base_resolved: Path) -> bool:
+        if candidate.is_symlink():
+            return False
+        try:
+            return candidate.resolve().is_relative_to(base_resolved)
+        except OSError:
+            return False
+
+    job = Path(job_dir)
+    if not job.is_dir() or not _is_within(job, root_resolved):
+        return []
+    job_resolved = job.resolve()
+    if job_resolved.parent != root_resolved:
+        return []
+
+    scrubbed_no_query = (
+        sanitize_secret_text(
+            sanitized_no_query,
+            environ=environ,
+            extra_secrets=all_extra_secrets,
+        )
+        if sanitized_no_query
+        else ""
+    )
+    sanitized_targets = {
+        val
+        for val in (sanitized_preserved, scrubbed_preserved, sanitized_no_query, scrubbed_no_query)
+        if isinstance(val, str) and val
+    }
+
+    def _matches_endpoint(val: Any) -> bool:
+        if not needs_endpoint_restore or not isinstance(val, str):
+            return False
+        stripped = val.strip()
+        if not stripped or stripped == live_endpoint:
+            return False
+        if stripped in sanitized_targets:
+            return True
+        if "://" in stripped and sanitized_preserved:
+            return sanitize_url_preserving_non_secret_query(stripped) == sanitized_preserved
+        return False
+
+    def _matches_kwarg(current_val: Any, live_val: Any, variants: list[Any]) -> bool:
+        if type(current_val) is type(live_val) and current_val == live_val:
+            return False
+        for variant in variants:
+            if type(current_val) is type(variant) and current_val == variant:
+                return True
+        if (
+            isinstance(current_val, str)
+            and isinstance(live_val, str)
+            and "://" in current_val
+            and "://" in live_val
+        ):
+            live_preserved = sanitize_url_preserving_non_secret_query(live_val)
+            if live_preserved and sanitize_url_preserving_non_secret_query(current_val) == live_preserved:
+                return True
+        return False
+
+    def _restore_in_kwargs(node: Any, *, is_root_kwargs: bool = False) -> bool:
+        changed = False
+        if isinstance(node, dict):
+            restored_keys: set[str] = set()
+            if is_root_kwargs and restorable_kwargs:
+                for key, (live_val, variants) in restorable_kwargs.items():
+                    if key in node and _matches_kwarg(node[key], live_val, variants):
+                        node[key] = copy.deepcopy(live_val)
+                        restored_keys.add(key)
+                        changed = True
+            if needs_endpoint_restore:
+                for key, val in list(node.items()):
+                    if key in restored_keys:
+                        continue
+                    if key == "base_url" and _matches_endpoint(val):
+                        node[key] = live_endpoint
+                        changed = True
+                    elif isinstance(val, (dict, list)) and _restore_in_kwargs(val, is_root_kwargs=False):
+                        changed = True
+        elif isinstance(node, list) and needs_endpoint_restore:
+            for item in node:
+                if isinstance(item, (dict, list)) and _restore_in_kwargs(item, is_root_kwargs=False):
+                    changed = True
+        return changed
+
+    def _restore_in_agent(agent_cfg: Any) -> bool:
+        if not isinstance(agent_cfg, dict):
+            return False
+        changed = False
+        if "base_url" in agent_cfg and _matches_endpoint(agent_cfg["base_url"]):
+            agent_cfg["base_url"] = live_endpoint
+            changed = True
+        if (
+            "kwargs" in agent_cfg
+            and isinstance(agent_cfg["kwargs"], (dict, list))
+            and _restore_in_kwargs(agent_cfg["kwargs"], is_root_kwargs=True)
+        ):
+            changed = True
+        return changed
+
+    def _restore_in_config(cfg: Any) -> bool:
+        if not isinstance(cfg, dict):
+            return False
+        changed = False
+        agents = cfg.get("agents")
+        if isinstance(agents, list):
+            for item in agents:
+                if _restore_in_agent(item):
+                    changed = True
+        if _restore_in_agent(cfg.get("agent")):
+            changed = True
+        if (
+            "kwargs" in cfg
+            and isinstance(cfg["kwargs"], (dict, list))
+            and _restore_in_kwargs(cfg["kwargs"], is_root_kwargs=True)
+        ):
+            changed = True
+        return changed
+
+    targets: list[Path] = []
+    job_cfg = job / "config.json"
+    if job_cfg.is_file() and _is_within(job_cfg, job_resolved):
+        targets.append(job_cfg)
+    try:
+        children = sorted(job.iterdir())
+    except OSError:
+        children = []
+    for trial_dir in children:
+        if not trial_dir.is_dir() or not _is_within(trial_dir, job_resolved):
+            continue
+        trial_cfg = trial_dir / "config.json"
+        if trial_cfg.is_file() and _is_within(trial_cfg, job_resolved):
+            targets.append(trial_cfg)
+
+    restored: list[Path] = []
+    for target in targets:
+        try:
+            raw_text = target.read_text(encoding="utf-8")
+            data = json.loads(raw_text)
+        except (OSError, json.JSONDecodeError):
+            continue
+        if _restore_in_config(data):
+            _atomic_write_text(
+                target,
+                json.dumps(data, ensure_ascii=False, indent=2),
+                mode=0o600,
+            )
+            restored.append(target)
+    return restored
+
+
 def run_agentic(
     runner: str,
     model_endpoint: str,
@@ -2403,6 +3872,7 @@ def run_agentic(
         sample = {"fractions": dict(sorted(shares.items())), "seed": seed,
                   "read_as": ("a share of each benchmark named: the rate is a reading of the subset drawn, not of the "
                               "benchmark, and is not compared with a run over all of it")}
+    resume_job: Path | None = None
     if runner == "bfcl":
         cmd = ["bfcl", "generate", "--model", model_endpoint, "--backend", "openai"]
         if tasks:
@@ -2498,7 +3968,8 @@ def run_agentic(
         if n_concurrent is not None:
             cmd += ["--n-concurrent", str(n_concurrent)]
         for key, value in sorted((agent_kwargs or {}).items()):
-            cmd += ["--agent-kwarg", f"{key}={value}"]
+            rendered = json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list)) else value
+            cmd += ["--agent-kwarg", f"{key}={rendered}"]
         if shares:
             share = shares[TERMINAL_BENCH["benchmark"]]
             population = harbor_task_names(TERMINAL_BENCH["dataset"], out_dir, run)
@@ -2520,6 +3991,7 @@ def run_agentic(
             if job == out_dir or not (job / "config.json").is_file():
                 raise RuntimeError(f"{out_dir} holds no Harbor job to resume (no stamped job dir with a config.json); "
                                    "run without --resume to start one (issue #905)")
+            resume_job = job
             # The limits a resumed job runs under are its first call's, already in its config, so a reason that does
             # not go with them is refused before the remaining trials run (PR #913 review round 4, issue #912).
             problem = timeout_problem(harbor_timeouts(_read_json(job / "config.json")), timeout_reason)
@@ -2644,10 +4116,70 @@ def run_agentic(
         if named_again:
             raise RuntimeError(f"--harness-args names {', '.join(named_again)}, which decides the items the share "
                                "reads and is set by --sample-fraction and --seed (issue #831)")
+    owned_cmd_len = len(cmd)
     if not resume:
         cmd += extra_args or []
 
     import time
+
+    from ..api_provider import (
+        assert_no_secrets_in_record,
+        extract_secret_values_from_judge,
+        extract_url_credentials,
+        sanitize_judge_record,
+        sanitize_secret_text,
+        sanitize_url_without_credentials,
+    )
+
+    judge_secrets = extract_secret_values_from_judge(judge)
+    endpoint_secrets = extract_url_credentials(model_endpoint)
+    agent_kwarg_secrets = _extract_agent_kwargs_secrets(agent_kwargs)
+    extra_secrets = list(dict.fromkeys([*judge_secrets, *endpoint_secrets, *agent_kwarg_secrets]))
+    persisted_judge = sanitize_judge_record(judge, extra_secrets=extra_secrets)
+    persisted_agent_kwargs = sanitize_judge_record(
+        agent_kwargs,
+        extra_secrets=extra_secrets,
+        preserve_non_secret_query=True,
+    )
+    safe_model_endpoint = sanitize_url_without_credentials(model_endpoint)
+
+    if provider is not None:
+        from ..api_provider import (
+            classify_api_failures,
+            evalscope_uses_judge,
+            extract_response_model_id,
+        )
+
+        if provider == "anthropic" and runner == "evalscope" and evalscope_uses_judge(judge, extra_args):
+            raise RuntimeError(
+                "evalscope reads OPENAI_API_KEY for both the evaluated OpenAI-compatible endpoint and its LLM judge, "
+                "so running --provider anthropic with an evalscope judge cannot isolate ANTHROPIC_API_KEY from judge "
+                "credentials; run judge-free evalscope benchmarks or a harness that separates model and judge "
+                "credentials (issue #914)"
+            )
+        launch_env = dict(provider_env) if provider_env is not None else None
+        api_key_read_as = api_key_read_as_override
+        _assert_no_provider_secrets_in_live_command(
+            cmd,
+            environ=launch_env,
+            owned_prefix_len=owned_cmd_len,
+            model_endpoint=model_endpoint,
+            judge=judge,
+            agent_kwargs=agent_kwargs,
+            extra_secrets=extra_secrets,
+            raw_guard_inputs={
+                "model_endpoint": model_endpoint,
+                "judge": judge,
+                "agent_kwargs": agent_kwargs,
+                "extra_args": list(extra_args or ()),
+            },
+        )
+        if resume and extra_args:
+            assert_no_secrets_in_record(list(extra_args), environ=launch_env, extra_secrets=extra_secrets)
+    elif runner == "harbor":
+        launch_env, api_key_read_as = harbor_environment()
+    else:
+        launch_env, api_key_read_as = None, None
 
     # Each call that runs a Harbor job is written down before harbor starts and again when it ends, however it ends:
     # an interrupted call writes no record, and its time is still part of the job's (issue #905).
@@ -2704,29 +4236,6 @@ def run_agentic(
                 seen_top.add(candidate)
                 dirs_found.append(candidate)
         return dirs_found
-    if provider is not None:
-        from ..api_provider import (
-            assert_no_secrets_in_record,
-            classify_api_failures,
-            evalscope_uses_judge,
-            extract_response_model_id,
-            sanitize_secret_text,
-        )
-
-        if provider == "anthropic" and runner == "evalscope" and evalscope_uses_judge(judge, extra_args):
-            raise RuntimeError(
-                "evalscope reads OPENAI_API_KEY for both the evaluated OpenAI-compatible endpoint and its LLM judge, "
-                "so running --provider anthropic with an evalscope judge cannot isolate ANTHROPIC_API_KEY from judge "
-                "credentials; run judge-free evalscope benchmarks or a harness that separates model and judge "
-                "credentials (issue #914)"
-            )
-        launch_env = dict(provider_env) if provider_env is not None else None
-        api_key_read_as = api_key_read_as_override
-        assert_no_secrets_in_record(cmd, environ=launch_env)
-    elif runner == "harbor":
-        launch_env, api_key_read_as = harbor_environment()
-    else:
-        launch_env, api_key_read_as = None, None
     launch = run_letting_harbor_stop if runner == "harbor" and run is _SUBPROCESS_RUN else run
     from ..manifest import write_json
 
@@ -2760,8 +4269,17 @@ def run_agentic(
                 repeat_cmd = list(cmd)
                 repeat_cmd[work_dir_idx] = str(repeat_work_dir)
                 if provider is not None:
-                    assert_no_secrets_in_record(repeat_cmd, environ=launch_env)
+                    _assert_no_provider_secrets_in_live_command(
+                        repeat_cmd,
+                        environ=launch_env,
+                        owned_prefix_len=owned_cmd_len,
+                        model_endpoint=model_endpoint,
+                        judge=judge,
+                        agent_kwargs=agent_kwargs,
+                        extra_secrets=extra_secrets,
+                    )
                 rep_started = time.monotonic()
+                removed_malformed: list[Path] = []
                 try:
                     rep_proc = launch(
                         repeat_cmd, capture_output=True, text=True, check=False,
@@ -2773,10 +4291,21 @@ def run_agentic(
                         "processes by design (docs/steps/04-eval.md); install BFCL v3, tau2-bench, "
                         "evalscope or Harbor into the environment first."
                     )
+                finally:
+                    removed_malformed = _scrub_retained_harness_configs(
+                        repeat_work_dir,
+                        runner=runner,
+                        environ=launch_env,
+                        extra_secrets=extra_secrets,
+                    )
                 per_repeat_elapsed.append(time.monotonic() - rep_started)
                 if rep_proc.returncode != 0:
+                    safe_stderr = sanitize_secret_text(
+                        (getattr(rep_proc, "stderr", "") or "")[-4000:],
+                        environ=launch_env,
+                        extra_secrets=extra_secrets,
+                    )
                     if provider is not None:
-                        safe_stderr = sanitize_secret_text((getattr(rep_proc, "stderr", "") or "")[-4000:], environ=launch_env)
                         api_fail = classify_api_failures(
                             stderr=getattr(rep_proc, "stderr", "") or "",
                             stdout=getattr(rep_proc, "stdout", "") or "",
@@ -2789,15 +4318,23 @@ def run_agentic(
                             )
                         raise RuntimeError(f"{runner} repeat {rep_idx}/{repeats} failed (exit {rep_proc.returncode}):\n{safe_stderr}")
                     raise RuntimeError(
-                        f"{runner} repeat {rep_idx}/{repeats} failed (exit {rep_proc.returncode}):\n"
-                        f"{(getattr(rep_proc, 'stderr', '') or '')[-4000:]}"
+                        f"{runner} repeat {rep_idx}/{repeats} failed (exit {rep_proc.returncode}):\n{safe_stderr}"
+                    )
+                if removed_malformed:
+                    raise RuntimeError(
+                        _format_malformed_retained_config_error(
+                            runner,
+                            removed_malformed,
+                            repeat_work_dir,
+                            repeat_context=f"repeat {rep_idx}/{repeats}",
+                        )
                     )
                 rep_run_dir = resolve_run_dir(repeat_work_dir, repeat_applied_layout)["run_dir"]
                 rep_eval_type = evalscope_eval_type(rep_run_dir)
                 if rep_eval_type is not None and rep_eval_type != EVALSCOPE_EVAL_TYPE:
                     raise RuntimeError(
                         f"evalscope repeat {rep_idx}/{repeats} answered through "
-                        f"{rep_eval_type or 'a backend its config does not name'}, not the server at {model_endpoint} "
+                        f"{rep_eval_type or 'a backend its config does not name'}, not the server at {safe_model_endpoint} "
                         f"({EVALSCOPE_EVAL_TYPE}), so the run measured no model and nothing is recorded "
                         "(issues #667, #920)"
                     )
@@ -2808,24 +4345,74 @@ def run_agentic(
             proc = repeat_procs[-1]
             repeat_resolution = {"run_dir": repeat_staging_dir, "chosen_from": chosen_from, "other_runs": other_runs}
         else:
-            try:
-                proc = launch(cmd, capture_output=True, text=True, check=False, **({"env": launch_env} if launch_env else {}))
-            except FileNotFoundError:
-                if session:
-                    harbor_session_drop(out_dir, session)
-                    session = None
-                raise RuntimeError(
-                    f"Runner '{runner}' is not installed. Agentic harnesses run as external "
-                    "processes by design (docs/steps/04-eval.md); install BFCL v3, tau2-bench, "
-                    "evalscope or Harbor into the environment first."
+            launched_harness = False
+            removed_malformed: list[Path] = []
+            scrub_only_dirs: list[Path] | None = None
+            scrub_pre_existing_files: dict[Path, _RetainedFileSignature] | None = None
+            if runner == "harbor" and resume and resume_job is not None:
+                scrub_only_dirs = [resume_job]
+            elif runner in ("harbor", "evalscope"):
+                scrub_pre_existing_files = _snapshot_retained_harness_configs(
+                    out_dir,
+                    runner=runner,
                 )
+            try:
+                if runner == "harbor" and resume and resume_job is not None:
+                    _restore_harbor_resume_endpoint_credentials(
+                        out_dir,
+                        resume_job,
+                        model_endpoint=model_endpoint,
+                        agent_kwargs=agent_kwargs,
+                        environ=launch_env,
+                        extra_secrets=extra_secrets,
+                    )
+                launched_harness = True
+                try:
+                    proc = launch(
+                        cmd,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                        **({"env": launch_env} if launch_env else {}),
+                    )
+                except FileNotFoundError:
+                    if session:
+                        harbor_session_drop(out_dir, session)
+                        session = None
+                    raise RuntimeError(
+                        f"Runner '{runner}' is not installed. Agentic harnesses run as external "
+                        "processes by design (docs/steps/04-eval.md); install BFCL v3, tau2-bench, "
+                        "evalscope or Harbor into the environment first."
+                    )
             finally:
-                if session:
-                    harbor_session_end(out_dir, session, time.monotonic() - started,
-                                       proc.returncode if proc is not None else "interrupted")
+                try:
+                    if session:
+                        if not launched_harness:
+                            harbor_session_drop(out_dir, session)
+                        else:
+                            harbor_session_end(
+                                out_dir,
+                                session,
+                                time.monotonic() - started,
+                                proc.returncode if proc is not None else "interrupted",
+                            )
+                finally:
+                    if runner in ("harbor", "evalscope"):
+                        removed_malformed = _scrub_retained_harness_configs(
+                            out_dir,
+                            runner=runner,
+                            environ=launch_env,
+                            extra_secrets=extra_secrets,
+                            only_dirs=scrub_only_dirs,
+                            pre_existing_files=scrub_pre_existing_files,
+                        )
             if proc.returncode != 0:
+                safe_stderr = sanitize_secret_text(
+                    (getattr(proc, "stderr", "") or "")[-4000:],
+                    environ=launch_env,
+                    extra_secrets=extra_secrets,
+                )
                 if provider is not None:
-                    safe_stderr = sanitize_secret_text((getattr(proc, "stderr", "") or "")[-4000:], environ=launch_env)
                     api_fail = classify_api_failures(
                         stderr=getattr(proc, "stderr", "") or "",
                         stdout=getattr(proc, "stdout", "") or "",
@@ -2837,7 +4424,11 @@ def run_agentic(
                             f"exit {proc.returncode}):\n{safe_stderr}"
                         )
                     raise RuntimeError(f"{runner} failed (exit {proc.returncode}):\n{safe_stderr}")
-                raise RuntimeError(f"{runner} failed (exit {proc.returncode}):\n{(getattr(proc, 'stderr', '') or '')[-4000:]}")
+                raise RuntimeError(f"{runner} failed (exit {proc.returncode}):\n{safe_stderr}")
+            if removed_malformed:
+                raise RuntimeError(
+                    _format_malformed_retained_config_error(runner, removed_malformed, out_dir)
+                )
 
         elapsed = time.monotonic() - started
         sessions = harbor_sessions(out_dir, harbor_job_dir(out_dir).name) if runner == "harbor" else None
@@ -2847,7 +4438,7 @@ def run_agentic(
             elapsed_read = sessions["elapsed_seconds_total"]
         else:
             elapsed_read = elapsed
-        result: dict[str, Any] = {"runner": runner, "model_endpoint": model_endpoint, "tasks": tasks or [],
+        result: dict[str, Any] = {"runner": runner, "model_endpoint": safe_model_endpoint, "tasks": tasks or [],
                                   # A job whose earlier call did not record its time took an unknown time; this call's
                                   # own is named apart rather than as the job's (review round 1).
                                   "elapsed_seconds": round(elapsed_read, 1) if elapsed_read is not None else None}
@@ -2895,8 +4486,8 @@ def run_agentic(
                 "model_handed": ({"model": model_name, "api_format": (api_format or HARBOR_API_FORMAT),
                                   "provider_mapping": "skipped"}
                                  if runner == "harbor" and model_name else None),
-                "judge": judge,
-                "judge_version": judge_version(judge),
+                "judge": persisted_judge,
+                "judge_version": judge_version(persisted_judge),
                 "sandbox": sandbox,
                 "dataset_args": dataset_args,
                 "seed": seed,
@@ -2979,7 +4570,7 @@ def run_agentic(
                     if answered_through is not None and answered_through != EVALSCOPE_EVAL_TYPE:
                         raise RuntimeError(
                             f"evalscope answered through {answered_through or 'a backend its config does not name'}, not "
-                            f"the server at {model_endpoint} ({EVALSCOPE_EVAL_TYPE}), so the run measured no model and "
+                            f"the server at {safe_model_endpoint} ({EVALSCOPE_EVAL_TYPE}), so the run measured no model and "
                             "nothing is recorded (issue #667)")
                     result["answered_through"] = answered_through
                 if effective_ct_kwargs is not None:
@@ -2992,7 +4583,7 @@ def run_agentic(
             if runner == "harbor":
                 settings = harbor_settings(read_from, benchmarks[0])
                 result.update({"agent": agent, "environment": environment, "n_attempts": n_attempts,
-                               "n_concurrent": n_concurrent, "agent_kwargs": agent_kwargs,
+                               "n_concurrent": n_concurrent, "agent_kwargs": persisted_agent_kwargs,
                                # The settings as the harness wrote them in its own job config, so a noise record
                                # compares the run the harness read under and not the flags ablator passed (issue #91).
                                "settings": settings,
@@ -3178,7 +4769,7 @@ def run_agentic(
                 )
             if len(resp_models) == 1:
                 result["response_model"] = next(iter(resp_models))
-            assert_no_secrets_in_record(result, environ=launch_env)
+            assert_no_secrets_in_record(result, environ=launch_env, extra_secrets=extra_secrets)
             if api_fail["all_failed"]:
                 raise RuntimeError(api_fail["reason"] or "all agentic trials failed due to API errors (issue #914)")
         elif isinstance(server, dict):
@@ -3190,6 +4781,7 @@ def run_agentic(
                 result["vllm_determinism"] = inspect_vllm_cli_args(srv_args)
         if eval_profile is not None:
             result["eval_profile"] = copy.deepcopy(eval_profile)
+        assert_no_secrets_in_record(result, environ=launch_env, extra_secrets=extra_secrets)
 
         # Promote staged repeat outputs ONLY after every repeat and every validation check has passed, so a failed
         # or interrupted run never displaces or corrupts existing evidence (issue #920).

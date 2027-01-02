@@ -681,17 +681,29 @@ def recorded_tensor(values, run_dir: Path | None, tensors_file: str | None,
     if run_dir is None or not tensors_file:
         return None, "the record names a key, but no tensors file was kept or handed to this call"
     if "file" not in opened:
-        path = Path(run_dir) / tensors_file
-        opened["file"], opened["why"] = None, f"the tensors file {tensors_file} the record names is not in the run dir"
-        if path.exists():
-            from safetensors import safe_open
+        from .checkpoints import resolve_contained_path
 
-            # A file that is cut short or not a safetensors file is a file this call cannot read, which the caller
-            # names as a tensor not put back rather than as an error that stops it (PR #513 review round 1).
-            try:
-                opened["file"] = safe_open(str(path), framework="pt")
-            except Exception as exc:  # noqa: BLE001 - any failure to open is a file this call cannot read
-                opened["why"] = f"the tensors file {tensors_file} could not be read ({type(exc).__name__}: {exc})"
+        try:
+            path = resolve_contained_path(Path(run_dir), tensors_file, label="transplant_arm.tensors_file")
+        except ValueError as exc:
+            opened["file"], opened["why"] = (
+                None,
+                f"the tensors file {tensors_file!r} is unsafe or escapes the run dir ({exc})",
+            )
+        else:
+            opened["file"], opened["why"] = (
+                None,
+                f"the tensors file {tensors_file} the record names is not in the run dir",
+            )
+            if path.is_file():
+                from safetensors import safe_open
+
+                # A file that is cut short or not a safetensors file is a file this call cannot read, which the caller
+                # names as a tensor not put back rather than as an error that stops it (PR #513 review round 1).
+                try:
+                    opened["file"] = safe_open(str(path), framework="pt")
+                except Exception as exc:  # noqa: BLE001 - any failure to open is a file this call cannot read
+                    opened["why"] = f"the tensors file {tensors_file} could not be read ({type(exc).__name__}: {exc})"
     handle = opened["file"]
     if handle is None:
         return None, opened["why"]

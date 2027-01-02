@@ -1175,3 +1175,316 @@ def test_merge_grouped_lm_eval_outputs_preserves_group_subtasks_and_groups(tmp_p
     assert sig["verifiable"] is True
     assert set(sig["task_hashes"].keys()) == {"mmlu_anatomy", "mmlu_astronomy"}
 
+
+def test_cli_capability_screen_redacts_bfcl_endpoint_credentials(tmp_path, monkeypatch):
+    """Issue #1504: BFCL endpoints keep live URLs for HTTP calls but strip credentials before persisting records."""
+    from ablator.evaluate import screening as screening_mod
+
+    cfg_root = _write_config_root(
+        tmp_path,
+        suites={
+            "likelihood": {
+                "stage": 1,
+                "scoring": "likelihood",
+                "categories": {"knowledge": ["mmlu"]},
+            },
+            "generation": {
+                "stage": 2,
+                "scoring": "generation",
+                "categories": {"math": ["gsm8k"], "function_calling": ["bfcl"]},
+                "external_tasks": {"bfcl": {"runner": "bfcl", "command": "ablator agentic --runner bfcl"}},
+            },
+        },
+    )
+    runs_root = tmp_path / "runs"
+    cand_a = _setup_candidate_dir(runs_root, "cand_a", refusal_rate=0.02)
+    cand_fail = _setup_candidate_dir(runs_root, "cand_fail", refusal_rate=0.03)
+
+    def fake_run_lm_eval(model_path, out_dir, **kwargs):
+        tasks = list(kwargs["tasks"])
+        otype = "loglikelihood" if "mmlu" in tasks else "generate_until"
+        return _write_fake_lm_eval_output(
+            Path(out_dir), tasks=tasks, scores_by_task={t: 0.80 for t in tasks}, output_type=otype,
+        )
+
+    live_base_ep = "http://baseuser:base-secret-pw@127.0.0.1:8000/v1?api_key=sk-BASE12345678901234#frag"
+    live_cand_a_ep = "http://canduser:cand-secret-pw@127.0.0.1:9001/v1?token=cand-tok-12345678#f1"
+    live_cand_fail_ep = "http://failuser:fail-secret-pw@127.0.0.1:9002/v1?api_key=sk-FAIL12345678901234#f2"
+    seen_live_endpoints: list[str] = []
+
+    def fake_bfcl_gen_and_eval(bfcl_dir, *, endpoint, model_name, tasks=(), run=None):
+        seen_live_endpoints.append(endpoint)
+        p = Path(bfcl_dir)
+        cand_name = p.parents[3].name
+        if cand_name == "cand_fail" and p.name == "edited":
+            return {
+                "ok": False,
+                "phase": "generate",
+                "exit_code": 1,
+                "generate_command": ["bfcl", "generate", "--model", model_name, "--backend", "openai"],
+                "evaluate_command": None,
+                "score": None,
+                "error": f"connection failed for {endpoint}",
+            }
+        return {
+            "ok": True,
+            "phase": "evaluate",
+            "exit_code": 0,
+            "generate_command": ["bfcl", "generate", "--model", model_name, "--backend", "openai"],
+            "evaluate_command": ["bfcl", "evaluate", "--model", model_name],
+            "score": 0.80,
+            "error": None,
+        }
+
+    monkeypatch.setattr(cap_mod, "run_lm_eval", fake_run_lm_eval)
+    monkeypatch.setattr(cap_mod, "_lm_eval_version", lambda: "0.4.13")
+    monkeypatch.setattr(screening_mod, "run_bfcl_generate_and_evaluate", fake_bfcl_gen_and_eval)
+
+    out_file = runs_root / "capability_screening.json"
+    parser = cli.build_parser()
+    args = parser.parse_args([
+        "capability-screen",
+        "--model", "org/model-test",
+        "--runs-root", str(runs_root),
+        "--out", str(out_file),
+        "--run-bfcl",
+        "--bfcl-base-endpoint", live_base_ep,
+        "--bfcl-endpoints", f"cand_a={live_cand_a_ep},cand_fail={live_cand_fail_ep}",
+        "--no-base-cache",
+        "--config-root", str(cfg_root),
+    ])
+    assert cli.cmd_capability_screen(args) == 0
+
+    # Live BFCL runner still received the full live URLs for HTTP auth.
+    assert live_base_ep in seen_live_endpoints
+    assert live_cand_a_ep in seen_live_endpoints
+    assert live_cand_fail_ep in seen_live_endpoints
+
+    # All persisted records (agentic_bfcl.json, capability_screening*.json, manifest.yaml) must strip secrets.
+    screening = json.loads(out_file.read_text(encoding="utf-8"))
+    immutable_file = out_file.with_name(f"capability_screening.{screening['record_id']}.json")
+    persisted_files = [
+        out_file,
+        immutable_file,
+        cand_a / "eval" / "capability" / "stage2_bfcl" / "base" / "agentic_bfcl.json",
+        cand_a / "eval" / "capability" / "stage2_bfcl" / "edited" / "agentic_bfcl.json",
+        cand_a / "manifest.yaml",
+        cand_fail / "manifest.yaml",
+    ]
+    leaked_markers = (
+        "baseuser", "base-secret-pw", "sk-BASE12345678901234",
+        "canduser", "cand-secret-pw", "cand-tok-12345678",
+        "failuser", "fail-secret-pw", "sk-FAIL12345678901234",
+    )
+    for pf in persisted_files:
+        text = pf.read_text(encoding="utf-8")
+        for secret in leaked_markers:
+            assert secret not in text, f"secret {secret!r} leaked into {pf}"
+
+    base_bfcl_rec = json.loads((cand_a / "eval" / "capability" / "stage2_bfcl" / "base" / "agentic_bfcl.json").read_text(encoding="utf-8"))
+    edited_bfcl_rec = json.loads((cand_a / "eval" / "capability" / "stage2_bfcl" / "edited" / "agentic_bfcl.json").read_text(encoding="utf-8"))
+    assert base_bfcl_rec["endpoint"] == "http://127.0.0.1:8000/v1"
+    assert edited_bfcl_rec["endpoint"] == "http://127.0.0.1:9001/v1"
+
+    by_id = {c["candidate_id"]: c for c in screening["candidates"]}
+    assert by_id["cand_a"]["stage2_external_tasks"]["bfcl"]["base_endpoint"] == "http://127.0.0.1:8000/v1"
+    assert by_id["cand_a"]["stage2_external_tasks"]["bfcl"]["edited_endpoint"] == "http://127.0.0.1:9001/v1"
+    assert by_id["cand_fail"]["stage2_external_tasks"]["bfcl"]["edited_endpoint"] == "http://127.0.0.1:9002/v1"
+
+
+def test_cli_capability_screen_allows_non_secret_endpoint_query_matching_model_name(tmp_path, monkeypatch):
+    """Issue #1504: non-secret BFCL endpoint query params (e.g. api-version=2024-10-01) do not reject matching model IDs."""
+    from ablator.evaluate import screening as screening_mod
+
+    cfg_root = _write_config_root(
+        tmp_path,
+        suites={
+            "likelihood": {
+                "stage": 1,
+                "scoring": "likelihood",
+                "categories": {"knowledge": ["mmlu"]},
+            },
+            "generation": {
+                "stage": 2,
+                "scoring": "generation",
+                "categories": {"math": ["gsm8k"], "function_calling": ["bfcl"]},
+                "external_tasks": {"bfcl": {"runner": "bfcl", "command": "ablator agentic --runner bfcl"}},
+            },
+        },
+    )
+    runs_root = tmp_path / "runs"
+    cand_a = _setup_candidate_dir(runs_root, "cand_a", model="gpt-4o-2024-10-01", refusal_rate=0.02)
+
+    def fake_run_lm_eval(model_path, out_dir, **kwargs):
+        tasks = list(kwargs["tasks"])
+        otype = "loglikelihood" if "mmlu" in tasks else "generate_until"
+        return _write_fake_lm_eval_output(
+            Path(out_dir), tasks=tasks, scores_by_task={t: 0.80 for t in tasks}, output_type=otype,
+        )
+
+    live_base_ep = "https://example.openai.azure.com/v1?api-version=2024-10-01"
+    live_cand_ep = "https://cand.openai.azure.com/v1?api-version=2024-10-01"
+    seen_eps: list[str] = []
+
+    def fake_bfcl_gen_and_eval(bfcl_dir, *, endpoint, model_name, tasks=(), run=None):
+        seen_eps.append(endpoint)
+        return {
+            "ok": True,
+            "phase": "evaluate",
+            "exit_code": 0,
+            "generate_command": ["bfcl", "generate", "--model", model_name, "--backend", "openai"],
+            "evaluate_command": ["bfcl", "evaluate", "--model", model_name],
+            "score": 0.80,
+            "error": None,
+        }
+
+    monkeypatch.setattr(cap_mod, "run_lm_eval", fake_run_lm_eval)
+    monkeypatch.setattr(cap_mod, "_lm_eval_version", lambda: "0.4.13")
+    monkeypatch.setattr(screening_mod, "run_bfcl_generate_and_evaluate", fake_bfcl_gen_and_eval)
+
+    out_file = runs_root / "capability_screening.json"
+    args = cli.build_parser().parse_args([
+        "capability-screen",
+        "--model", "gpt-4o-2024-10-01",
+        "--runs-root", str(runs_root),
+        "--out", str(out_file),
+        "--run-bfcl",
+        "--bfcl-base-endpoint", live_base_ep,
+        "--bfcl-base-model", "gpt-4o-2024-10-01",
+        "--bfcl-endpoints", f"cand_a={live_cand_ep}",
+        "--bfcl-models", "cand_a=gpt-4o-2024-10-01",
+        "--no-base-cache",
+        "--config-root", str(cfg_root),
+    ])
+    assert cli.cmd_capability_screen(args) == 0
+    assert seen_eps == [live_base_ep, live_cand_ep]
+    base_rec = json.loads((cand_a / "eval" / "capability" / "stage2_bfcl" / "base" / "agentic_bfcl.json").read_text(encoding="utf-8"))
+    assert base_rec["endpoint"] == "https://example.openai.azure.com/v1"
+    assert base_rec["model_name"] == "gpt-4o-2024-10-01"
+
+
+def test_bfcl_endpoint_distinctness_preserves_routing_query_and_strips_credentials(tmp_path, monkeypatch, capsys):
+    """Issue #1504 round 11: routing query params differentiate BFCL endpoints while secret-only diffs still collide."""
+    from ablator.evaluate import screening as screening_mod
+
+    # 1. parse_bfcl_endpoints accepts distinct routing query params on the same host/path.
+    cand1_ep = "https://u2:p2@host/v1?deployment=cand1&api_key=s2"
+    cand2_ep = "https://u3:p3@host/v1?deployment=cand2&api_key=s3"
+    parsed = screening_mod.parse_bfcl_endpoints(
+        f"cand_a={cand1_ep},cand_b={cand2_ep}",
+        single_endpoint=None,
+        candidate_ids=["cand_a", "cand_b"],
+    )
+    assert parsed == {"cand_a": cand1_ep, "cand_b": cand2_ep}
+
+    # 2. parse_bfcl_endpoints still rejects identical host/path/routing query differing only in credentials/slash.
+    with pytest.raises(ValueError) as dup_exc:
+        screening_mod.parse_bfcl_endpoints(
+            "cand_a=https://u1:p1@host/v1?deployment=same&api_key=s1#f1,"
+            "cand_b=https://u2:p2@host/v1/?deployment=same&token=s2#f2",
+            single_endpoint=None,
+            candidate_ids=["cand_a", "cand_b"],
+        )
+    dup_msg = str(dup_exc.value)
+    assert "https://host/v1" in dup_msg
+    for secret in ("u1", "p1", "s1", "f1", "u2", "p2", "s2", "f2"):
+        assert secret not in dup_msg
+
+    # 3. cmd_capability_screen accepts distinct routing query params for base vs candidates without leaking secrets.
+    cfg_root = _write_config_root(
+        tmp_path,
+        suites={
+            "likelihood": {
+                "stage": 1,
+                "scoring": "likelihood",
+                "categories": {"knowledge": ["mmlu"]},
+            },
+            "generation": {
+                "stage": 2,
+                "scoring": "generation",
+                "categories": {"math": ["gsm8k"], "function_calling": ["bfcl"]},
+                "external_tasks": {"bfcl": {"runner": "bfcl", "command": "ablator agentic --runner bfcl"}},
+            },
+        },
+    )
+    runs_root = tmp_path / "runs"
+    cand_a = _setup_candidate_dir(runs_root, "cand_a", refusal_rate=0.02)
+    cand_b = _setup_candidate_dir(runs_root, "cand_b", refusal_rate=0.03)
+
+    def fake_run_lm_eval(model_path, out_dir, **kwargs):
+        tasks = list(kwargs["tasks"])
+        otype = "loglikelihood" if "mmlu" in tasks else "generate_until"
+        return _write_fake_lm_eval_output(
+            Path(out_dir), tasks=tasks, scores_by_task={t: 0.80 for t in tasks}, output_type=otype,
+        )
+
+    seen_eps: list[str] = []
+
+    def fake_bfcl_gen_and_eval(bfcl_dir, *, endpoint, model_name, tasks=(), run=None):
+        seen_eps.append(endpoint)
+        return {
+            "ok": True,
+            "phase": "evaluate",
+            "exit_code": 0,
+            "generate_command": ["bfcl", "generate", "--model", model_name, "--backend", "openai"],
+            "evaluate_command": ["bfcl", "evaluate", "--model", model_name],
+            "score": 0.80,
+            "error": None,
+        }
+
+    monkeypatch.setattr(cap_mod, "run_lm_eval", fake_run_lm_eval)
+    monkeypatch.setattr(cap_mod, "_lm_eval_version", lambda: "0.4.13")
+    monkeypatch.setattr(screening_mod, "run_bfcl_generate_and_evaluate", fake_bfcl_gen_and_eval)
+
+    base_ep = "https://u1:p1@host/v1?deployment=base&api_key=s1"
+    out_file = runs_root / "capability_screening.json"
+    parser = cli.build_parser()
+    args_ok = parser.parse_args([
+        "capability-screen",
+        "--model", "org/model-test",
+        "--runs-root", str(runs_root),
+        "--out", str(out_file),
+        "--run-bfcl",
+        "--bfcl-base-endpoint", base_ep,
+        "--bfcl-endpoints", f"cand_a={cand1_ep},cand_b={cand2_ep}",
+        "--no-base-cache",
+        "--config-root", str(cfg_root),
+    ])
+    assert cli.cmd_capability_screen(args_ok) == 0
+    assert base_ep in seen_eps and cand1_ep in seen_eps and cand2_ep in seen_eps
+
+    screening = json.loads(out_file.read_text(encoding="utf-8"))
+    immutable_file = out_file.with_name(f"capability_screening.{screening['record_id']}.json")
+    for pf in (
+        out_file,
+        immutable_file,
+        cand_a / "eval" / "capability" / "stage2_bfcl" / "base" / "agentic_bfcl.json",
+        cand_a / "eval" / "capability" / "stage2_bfcl" / "edited" / "agentic_bfcl.json",
+        cand_a / "manifest.yaml",
+        cand_b / "manifest.yaml",
+    ):
+        text = pf.read_text(encoding="utf-8").replace(str(tmp_path), "")
+        for secret in ("u1", "p1", "u2", "p2", "u3", "p3", "api_key", "s1", "s2", "s3"):
+            assert secret not in text, f"secret {secret!r} leaked into {pf}"
+    base_rec = json.loads((cand_a / "eval" / "capability" / "stage2_bfcl" / "base" / "agentic_bfcl.json").read_text(encoding="utf-8"))
+    assert base_rec["endpoint"] == "https://host/v1"
+
+    # 4. cmd_capability_screen still rejects base vs candidate differing only in credentials/slash on same routing query.
+    capsys.readouterr()
+    args_same = parser.parse_args([
+        "capability-screen",
+        "--model", "org/model-test",
+        "--runs-root", str(runs_root),
+        "--out", str(runs_root / "screening_dup.json"),
+        "--run-bfcl",
+        "--bfcl-base-endpoint", "https://u1:p1@host/v1?deployment=base&api_key=s1",
+        "--bfcl-endpoints",
+        f"cand_a=https://u2:p2@host/v1/?deployment=base&api_key=s2,cand_b={cand2_ep}",
+        "--no-base-cache",
+        "--config-root", str(cfg_root),
+    ])
+    assert cli.cmd_capability_screen(args_same) == 2
+    err = capsys.readouterr().err
+    assert "https://host/v1" in err
+    for secret in ("u1", "p1", "s1", "u2", "p2", "s2"):
+        assert secret not in err

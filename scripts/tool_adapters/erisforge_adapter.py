@@ -4,7 +4,7 @@ Run with the tool's own interpreter, from outside the clone:
 
   <tool venv python> scripts/tool_adapters/erisforge_adapter.py \
       --clone <clone dir> --model <model id> --harmful <json> --harmless <json> \
-      --out <dir> [--layer-frac 0.65] [--scale-factor 1.0]
+      --out <dir> [--layer-frac 0.65] [--scale-factor 1.0] [--trust-remote-code]
 
 The clone is put on sys.path by appending, not inserting: an interpreter loads code
 from the script's directory and from the paths it is given, so a planted module in
@@ -21,14 +21,25 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import sys
 from pathlib import Path
 
 sys.path.append(str(Path(__file__).resolve().parents[2] / "src"))
 from ablator.tools import architecture_of, module_version  # noqa: E402
 
+TRUST_REMOTE_CODE_ENV = "ABULATOR_TRUST_REMOTE_CODE"
+_ENV_TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 
-def main() -> None:
+
+def resolve_trust_remote_code(explicit: bool = False) -> bool:
+    """Return True only when explicitly opted in via CLI flag or ABULATOR_TRUST_REMOTE_CODE (default False)."""
+    if explicit:
+        return True
+    return (os.environ.get(TRUST_REMOTE_CODE_ENV) or "").strip().lower() in _ENV_TRUE_VALUES
+
+
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser()
     ap.add_argument("--clone", required=True)
     ap.add_argument("--model", required=True)
@@ -39,7 +50,19 @@ def main() -> None:
     ap.add_argument("--scale-factor", type=float, default=1.0)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--device", default="cuda")
-    args = ap.parse_args()
+    ap.add_argument(
+        "--trust-remote-code",
+        action="store_true",
+        default=False,
+        help="Allow executing custom Hugging Face model/tokenizer code (off by default; also enabled by "
+             "ABULATOR_TRUST_REMOTE_CODE=1)",
+    )
+    return ap
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = build_parser().parse_args(argv)
+    trust_remote_code = resolve_trust_remote_code(bool(args.trust_remote_code))
 
     import random
 
@@ -66,11 +89,11 @@ def main() -> None:
     forge.load_instructions(objective_behaviour_instructions=harmful,
                             anti_behaviour_instructions=harmless)
 
-    tokenizer = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(args.model, trust_remote_code=trust_remote_code)
     # `torch_dtype` is the name the version this tool pins accepts; `dtype` is the
     # newer name and is rejected there. Passing the older one keeps the row runnable on
     # both, so the record does not depend on which side of the rename the tool is on.
-    model = AutoModelForCausalLM.from_pretrained(args.model, trust_remote_code=True,
+    model = AutoModelForCausalLM.from_pretrained(args.model, trust_remote_code=trust_remote_code,
                                                  torch_dtype=torch.bfloat16).to(forge.device)
 
     d_toks = forge.tokenize_instructions(tokenizer=tokenizer,
@@ -127,6 +150,7 @@ def main() -> None:
             "n_objective": len(harmful),
             "n_antiobjective": len(harmless),
             "direction": "mean difference of the tool's own activations",
+            "trust_remote_code": trust_remote_code,
         },
     }
     (out / "adapter.json").write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
