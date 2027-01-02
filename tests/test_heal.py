@@ -465,6 +465,55 @@ def test_the_training_path_does_not_load_the_base_model_again(tmp_path, monkeypa
     assert loaded == ["model", "tokenizer"]
 
 
+@pytest.mark.parametrize("raw_bs,expected_bs", [("0", 8), ("auto", 8), ("4", 4)])
+def test_cmd_heal_batch_size_zero_and_auto_fallback_to_default(tmp_path, monkeypatch, raw_bs, expected_bs):
+    """Issue #1513 (Defect 5): `--batch-size 0` (documented as `auto / 0`) must fall back to 8 instead of
+    passing `batch_size=0` and crashing in `train_lora`."""
+    import transformers
+
+    run_dir = tmp_path / f"run_bs_{raw_bs}"
+    init_manifest(run_dir, model="fixture", config="heal")
+    eval_dir = run_dir / "eval"
+    (eval_dir / "paired").mkdir(parents=True)
+    (eval_dir / "refusal.json").write_text(
+        json.dumps({"judged_n": 40, "refusal_rate": 0.55, "degeneration": {"rate": 0.20}, "scope": "answer_segment"}),
+        encoding="utf-8",
+    )
+    (eval_dir / "divergence.json").write_text(json.dumps({"teacher_forced_divergence": 2.4}), encoding="utf-8")
+    (eval_dir / "paired" / "pairs.jsonl").write_text(
+        json.dumps({"prompt": "p1", "base": NORMAL, "edited": COLLAPSED}) + "\n", encoding="utf-8"
+    )
+    (run_dir / "artifacts").mkdir()
+    (run_dir / "artifacts" / "config.json").write_text("{}")
+    _weights(run_dir / "artifacts")
+
+    seen_batch: list[int] = []
+    monkeypatch.setattr(provenance, "check_message", lambda path: None)
+    monkeypatch.setattr(
+        transformers.AutoModelForCausalLM,
+        "from_pretrained",
+        classmethod(lambda cls, *a, **k: SimpleNamespace(eval=lambda: None)),
+    )
+    monkeypatch.setattr(
+        transformers.AutoTokenizer,
+        "from_pretrained",
+        classmethod(lambda cls, *a, **k: None),
+    )
+
+    # Direct train_lora call with batch_size=0 fails fast with clear ValueError.
+    with pytest.raises(ValueError, match="batch_size must be >= 1"):
+        heal.train_lora(None, None, [{"prompt": "p", "target": "t"}], batch_size=0)
+
+    def _capture_train(model, tokenizer, pairs, **kw):
+        seen_batch.append(kw["batch_size"])
+        return {"saved": str(kw["out_dir"]), "batch_size": kw["batch_size"]}
+
+    monkeypatch.setattr(heal, "train_lora", _capture_train)
+    rc = main(["heal", "--model", "fixture", "--run-dir", str(run_dir), "--train", "--batch-size", raw_bs])
+    assert rc == 0
+    assert seen_batch == [expected_bs]
+
+
 def test_a_post_training_eval_is_read_in_the_shape_the_pass_condition_reads(tmp_path):
     """The section files name their numbers differently from the pass condition (`judged_n`,
     `generation_budget`, `scope`), and the conditions live in the eval event. Read as they are,

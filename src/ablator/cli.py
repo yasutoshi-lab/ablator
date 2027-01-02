@@ -25874,8 +25874,8 @@ def cmd_heal(args: argparse.Namespace) -> int:
             return 1
         pre_heal_audit_rec: dict[str, Any] | None = None
         if sft_lambda_arg > 0.0:
-            # Strict multi-scope (answer_segment + whole_text) and multi-language (en/ja/zh) refusal + unjudged
-            # audit on primary pairs BEFORE replay mixing and BEFORE loading the model (issue #1168, #1413).
+            # Strict multi-language answer_segment refusal + unjudged audit on primary pairs BEFORE replay
+            # mixing AND independently on any replay rows BEFORE loading the model (issue #1168, #1413, #1513).
             pre_heal_audit_rec = heal_mod.audit_sft_stabilization_refusal(
                 primary_pairs, judge=judge, action="stop"
             )
@@ -25899,6 +25899,35 @@ def cmd_heal(args: argparse.Namespace) -> int:
                     trained=False,
                 )
                 return 1
+            replay_rows_for_audit = [r for r in pairs if r.get("is_replay")]
+            if replay_rows_for_audit:
+                replay_audit_rec = heal_mod.audit_sft_stabilization_refusal(
+                    replay_rows_for_audit, judge=judge, threshold=0.0, action="stop"
+                )
+                if not replay_audit_rec["passed"]:
+                    print(
+                        f"heal: pre-heal replay refusal audit stopped training: {replay_audit_rec['reason']} "
+                        "(issue #1513)",
+                        file=sys.stderr,
+                    )
+                    manifest_mod.append_event(
+                        run_dir,
+                        manifest,
+                        "heal",
+                        status="error",
+                        audit_from=audit_from,
+                        trigger=t,
+                        pairs=len(pairs),
+                        error=replay_audit_rec["reason"],
+                        mixing=mixing,
+                        policy=policy,
+                        **({"coles_replay": coles_replay_record} if coles_replay_record is not None else {}),
+                        sft_lambda=sft_lambda_arg,
+                        pre_heal_refusal_audit=pre_heal_audit_rec,
+                        replay_refusal_audit=replay_audit_rec,
+                        trained=False,
+                    )
+                    return 1
         loaded_teacher_cache = None
         if loss_mode_arg != "sft":
             import torch
@@ -25984,8 +26013,10 @@ def cmd_heal(args: argparse.Namespace) -> int:
         ensure_pad_token(tokenizer)  # the training batches pad as every other step does (issue #185)
         # A training step's time is not the throughput the doubling search measures: it depends on the optimizer
         # and the adapter as much as on the batch shape, so the search's reading does not apply here. The run uses
-        # the number the flag named, and names that no trial produced it (issue #124).
-        train_batch = int(args.batch_size) if str(args.batch_size).isdigit() else 8
+        # the number the flag named, falling back to 8 when `--batch-size` is `auto` or `0` (issue #124, #1513).
+        raw_bs_str = str(args.batch_size).strip()
+        raw_bs = int(raw_bs_str) if raw_bs_str.isdigit() else 0
+        train_batch = raw_bs if raw_bs > 0 else 8
         # The labels end on the token the model ends a turn with. A config that names several ends the template does
         # not settle is not read as the document EOS: the adapter would learn to stop where the model does not end
         # a turn (issue #719).

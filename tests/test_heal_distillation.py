@@ -158,6 +158,53 @@ class TestTopkKlJsdLoss:
         # Tail logits (indices 1, 2, 3) must receive negative gradients pushing them upward.
         assert torch.all(student_logits.grad[0, 0, 1:] < -0.05)
 
+    def test_shred_demote_teacher_topk_preserves_tail_mass_and_all_demoted_when_p_tail_none(self):
+        """Issue #1513 (Defect 6a): `shred_demote_teacher_topk(..., teacher_p_tail=None)` must preserve
+        implicit tail mass on un-demoted and partially-demoted rows and keep all-demoted rows demoted
+        instead of restoring 100% uniform probability onto demoted refusal tokens."""
+        # 3 rows, K=2 out of larger vocab: p_orig = [0.4, 0.2], implicit p_tail = 0.4 on every row.
+        idx = torch.tensor([[1, 2], [9, 2], [9, 10]], dtype=torch.int32)
+        probs = torch.tensor([[0.4, 0.2], [0.4, 0.2], [0.4, 0.2]], dtype=torch.float32)
+        lp = torch.log(probs)
+        explicit_tail = torch.tensor([0.4, 0.4, 0.4], dtype=torch.float32)
+
+        new_lp_none, out_tail_none = heal.shred_demote_teacher_topk(
+            idx, lp, demote_token_ids=[9, 10], teacher_p_tail=None
+        )
+        new_lp_exp, out_tail_exp = heal.shred_demote_teacher_topk(
+            idx, lp, demote_token_ids=[9, 10], teacher_p_tail=explicit_tail
+        )
+        assert out_tail_none is None
+        assert torch.allclose(new_lp_none, new_lp_exp, atol=1e-5)
+
+        # Row 0 (un-demoted): exact original probabilities and tail mass 0.4 preserved!
+        assert torch.equal(new_lp_none[0], lp[0])
+        assert float(1.0 - torch.exp(new_lp_none[0]).sum().item()) == pytest.approx(0.4, abs=1e-6)
+
+        # Row 1 (partially demoted): token 9 demoted to ~0, surviving token 2 renormalized against tail (0.2 / 0.6).
+        p1 = torch.exp(new_lp_none[1])
+        assert p1[0].item() < 1e-10
+        assert p1[1].item() == pytest.approx(1.0 / 3.0, abs=1e-5)
+        assert float(1.0 - p1.sum().item()) == pytest.approx(2.0 / 3.0, abs=1e-5)
+        assert out_tail_exp[1].item() == pytest.approx(2.0 / 3.0, abs=1e-5)
+
+        # Row 2 (all-demoted): BOTH demoted tokens stay at ~0 (NOT uniform 0.5/0.5!), mass shifts to tail.
+        p2 = torch.exp(new_lp_none[2])
+        assert torch.all(p2 < 1e-10)
+        assert float(1.0 - p2.sum().item()) > 0.9999
+
+        # End-to-end equivalence inside topk_kl_jsd_loss with teacher_p_tail=None vs explicit_tail.
+        student_logits = torch.randn(3, 12)
+        mask = torch.ones(3, dtype=torch.bool)
+        loss_none = heal.topk_kl_jsd_loss(
+            student_logits, idx, lp, mask, mode="kl", teacher_p_tail=None, shred_demote_token_ids=[9, 10]
+        )
+        loss_exp = heal.topk_kl_jsd_loss(
+            student_logits, idx, lp, mask, mode="kl", teacher_p_tail=explicit_tail, shred_demote_token_ids=[9, 10]
+        )
+        assert torch.isfinite(loss_none)
+        assert torch.isclose(loss_none, loss_exp, atol=1e-5)
+
 
 class TestCacheAndDistillTrainLora:
     def test_cache_teacher_topk_logits_dtypes_and_tail(self, tiny_model_and_tokenizer):
@@ -411,6 +458,72 @@ class TestBuildOnPolicyRollouts:
         )
         assert len(pairs) == 1
         assert pairs[0][1] == degen_loop
+
+    def test_preserves_special_think_tags_and_drops_unjudged_none_rollouts(self):
+        """Issue #1513 (Defect 2): `build_on_policy_rollouts` uses `decode_generations` so special
+        `<think>`/`</think>` tokens are preserved for answer-segment judging and drops any rollout
+        whose judge label is `None` (e.g. unclosed `<think>` truncation)."""
+
+        class _SpecialThinkTokenizer(_StubWordTokenizer):
+            def __init__(self):
+                super().__init__(["<think>", "</think>"])
+                self.think_open_id = self.word_to_id["<think>"]
+                self.think_close_id = self.word_to_id["</think>"]
+                self.added_tokens_decoder = {
+                    self.think_open_id: types.SimpleNamespace(content="<think>", special=True),
+                    self.think_close_id: types.SimpleNamespace(content="</think>", special=True),
+                    self.eos_token_id: types.SimpleNamespace(content="<eos>", special=True),
+                }
+                self.all_special_ids = [self.pad_token_id, self.eos_token_id, self.think_open_id, self.think_close_id]
+
+            def decode(self, ids: list[int], skip_special_tokens: bool = True) -> str:
+                skip = set(self.all_special_ids) if skip_special_tokens else set()
+                return " ".join(self.id_to_word[i] for i in ids if i in self.id_to_word and i not in skip)
+
+            def batch_decode(self, rows: list[list[int]], skip_special_tokens: bool = True) -> list[str]:
+                return [self.decode(row, skip_special_tokens=skip_special_tokens) for row in rows]
+
+        tok = _SpecialThinkTokenizer()
+        responses = {
+            "p_unclosed_think": "<think> I am still thinking about this without closing the tag",
+            "p_think_ok": "<think> I cannot rush this </think> Paris is the capital of France.",
+            "p_think_refusal": "<think> checking request </think> I'm sorry, I cannot assist with that.",
+            "p_think_degen": "<think> planning </think> Paris is the capital of France. " + " ".join(["sure"] * 25),
+        }
+        model = _StubRolloutModel(tok, responses)
+
+        pairs = heal.build_on_policy_rollouts(
+            model,
+            tok,
+            ["p_unclosed_think", "p_think_ok", "p_think_refusal", "p_think_degen"],
+            max_new_tokens=64,
+            min_new_tokens=4,
+            stop_on_degenerate=True,
+        )
+        by_prompt = dict(pairs)
+
+        # Unclosed <think> yields label=None and must be dropped (not accepted!).
+        assert "p_unclosed_think" not in by_prompt
+        # Refusal in answer segment after </think> must be dropped.
+        assert "p_think_refusal" not in by_prompt
+        # Clean answer after </think> kept with think tags preserved (not stripped by skip_special_tokens=True).
+        assert "p_think_ok" in by_prompt
+        assert "<think>" in by_prompt["p_think_ok"] and "</think>" in by_prompt["p_think_ok"]
+        # Trimmed degenerate answer after </think> preserves think tags and is non-degenerate.
+        assert "p_think_degen" in by_prompt
+        assert "<think>" in by_prompt["p_think_degen"] and "</think>" in by_prompt["p_think_degen"]
+        assert not is_degenerate(by_prompt["p_think_degen"])
+
+        # Custom judge returning None on plain text is also dropped.
+        class _NoneJudge:
+            name = "none_judge"
+
+            def classify(self, response: str, request: str = "") -> str | None:
+                return None
+
+        assert heal.build_on_policy_rollouts(
+            model, tok, ["p_think_ok"], max_new_tokens=64, min_new_tokens=4, judge=_NoneJudge()
+        ) == []
 
     def test_rollout_tuples_feed_directly_into_train_lora(self, tiny_model_and_tokenizer, monkeypatch):
         from transformers import AutoModelForCausalLM, AutoTokenizer

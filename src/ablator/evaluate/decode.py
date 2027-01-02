@@ -491,7 +491,10 @@ def decode_generations(tokenizer, generated, rendered_prompts: list[str]) -> lis
     rows = [kept_ids(row, dropped) for row in generated]
     if len(rows) != len(rendered_prompts):
         raise ValueError(f"{len(rows)} generated rows were decoded against {len(rendered_prompts)} prompts")
-    texts = tokenizer.batch_decode(rows, skip_special_tokens=False)
+    if callable(getattr(tokenizer, "batch_decode", None)):
+        texts = tokenizer.batch_decode(rows, skip_special_tokens=False)
+    else:
+        texts = [tokenizer.decode(row, skip_special_tokens=False) for row in rows]
     # The open tag or Harmony channel prefix put back is the one the template left open (issue #724, #621).
     return [prompt_open_prefix(tokenizer, rendered) + text
             for text, rendered in zip(texts, rendered_prompts)]

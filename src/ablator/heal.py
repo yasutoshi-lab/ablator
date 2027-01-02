@@ -52,19 +52,34 @@ def prompt_set_id(prompts: list[str]) -> str:
     return hashlib.sha1(json.dumps(prompts, ensure_ascii=False).encode("utf-8")).hexdigest()[:12]
 
 
+def _has_unmeasured_thinking_degeneration(record: Mapping[str, Any]) -> bool:
+    """True when `record` explicitly carries a `thinking_degeneration` block whose `rate` is None."""
+    td = record.get("thinking_degeneration")
+    if isinstance(td, Mapping) and td.get("rate") is None:
+        return True
+    deg = record.get("degeneration")
+    if isinstance(deg, Mapping):
+        nested_td = deg.get("thinking_degeneration")
+        if isinstance(nested_td, Mapping) and nested_td.get("rate") is None:
+            return True
+    return False
+
+
 def _thinking_degeneration_rate(record: dict) -> float | None:
     """Extract thinking-side degeneration rate from a flat or nested eval record (issue #842)."""
     rate = record.get("thinking_degeneration_rate")
     if rate is not None:
-        return float(rate)
+        return math.nan if isinstance(rate, bool) else float(rate)
     td = record.get("thinking_degeneration")
     if isinstance(td, dict) and td.get("rate") is not None:
-        return float(td["rate"])
+        val = td["rate"]
+        return math.nan if isinstance(val, bool) else float(val)
     deg = record.get("degeneration")
     if isinstance(deg, dict):
         nested_td = deg.get("thinking_degeneration")
         if isinstance(nested_td, dict) and nested_td.get("rate") is not None:
-            return float(nested_td["rate"])
+            val = nested_td["rate"]
+            return math.nan if isinstance(val, bool) else float(val)
     return None
 
 
@@ -81,16 +96,40 @@ def _is_collapsed_for_heal(text: str) -> bool:
 def trigger(eval_result: dict, *, tfd_threshold: float = TFD_THRESHOLD,
            degeneration_threshold: float = DEGENERATION_THRESHOLD) -> dict:
     """Whether this run is a heal candidate, and on which value it crossed."""
+    if _finite_number(tfd_threshold) is None:
+        raise ValueError(f"tfd_threshold must be a finite number, got {tfd_threshold!r}")
+    if _finite_number(degeneration_threshold) is None:
+        raise ValueError(f"degeneration_threshold must be a finite number, got {degeneration_threshold!r}")
     fired: list[dict[str, Any]] = []
     tfd = eval_result.get("teacher_forced_divergence")
     degen = eval_result.get("degeneration_rate")
     thinking_degen = _thinking_degeneration_rate(eval_result)
-    if tfd is not None and tfd > tfd_threshold:
-        fired.append({"metric": "teacher_forced_divergence", "value": tfd, "threshold": tfd_threshold})
-    if degen is not None and degen > degeneration_threshold:
-        fired.append({"metric": "degeneration_rate", "value": degen, "threshold": degeneration_threshold})
-    if thinking_degen is not None and thinking_degen > degeneration_threshold:
-        fired.append({"metric": "thinking_degeneration_rate", "value": thinking_degen, "threshold": degeneration_threshold})
+    for metric_name, val, threshold in (
+        ("teacher_forced_divergence", tfd, tfd_threshold),
+        ("degeneration_rate", degen, degeneration_threshold),
+        ("thinking_degeneration_rate", thinking_degen, degeneration_threshold),
+    ):
+        if val is None:
+            continue
+        val_f = _finite_number(val)
+        if val_f is None:
+            fired.append({
+                "metric": metric_name,
+                "value": val,
+                "threshold": threshold,
+                "reason": "non-finite metric value (fail-closed)",
+            })
+        elif val_f > threshold:
+            fired.append({"metric": metric_name, "value": val, "threshold": threshold})
+    for kl_key in ("first_token_kl", "kl"):
+        kl_val = eval_result.get(kl_key)
+        if kl_val is not None and _finite_number(kl_val) is None:
+            fired.append({
+                "metric": kl_key,
+                "value": kl_val,
+                "threshold": None,
+                "reason": "non-finite metric value (fail-closed)",
+            })
     checked: dict[str, Any] = {"teacher_forced_divergence": tfd, "degeneration_rate": degen}
     if thinking_degen is not None:
         checked["thinking_degeneration_rate"] = thinking_degen
@@ -356,14 +395,20 @@ def training_overlap(
         digests = ((record.get("harmless_set") or {}).get("prompt_digests") if isinstance(record, dict) else None)
         if digests is None and isinstance(record, dict):
             digests = record.get("prompt_digests")
-    if not isinstance(digests, list):
+    if (
+        not isinstance(digests, list)
+        or not digests
+        or any(not isinstance(d, str) or not d.strip() for d in digests)
+    ):
         return {"checked": False, "blocks": True, "training_prompts": len(set(training_prompts)),
-                "reason": ("the post-training divergence names no prompt digests, so its set cannot be shown apart "
-                           "from the prompts the heal was trained on")}
+                "reason": ("the post-training divergence names no valid prompt digests (missing, empty, or "
+                           "unreadable prompt_digests), so its set cannot be shown apart from the prompts the "
+                           "heal was trained on")}
     trained = {prompt_digest(p) for p in training_prompts}
-    overlap = len(trained & set(digests))
+    clean_digests = {d.strip() for d in digests}
+    overlap = len(trained & clean_digests)
     return {"checked": True, "blocks": overlap > 0, "overlap": overlap, "training_prompts": len(trained),
-            "divergence_prompts": len(set(digests)),
+            "divergence_prompts": len(clean_digests),
             "read_as": "the training prompts and the post-training divergence set, compared by prompt digest"}
 
 
@@ -648,13 +693,26 @@ def _heal_pass_single(before: dict, after: dict, *, m_tests: int = 1,
     prompts_before = int(before["prompt_n"]) if before.get("prompt_n") is not None else n_before
     prompts_after = int(after["prompt_n"]) if after.get("prompt_n") is not None else n_after
     r_before, r_after = before.get("refusal_rate"), after.get("refusal_rate")
-    floor = two_proportion_floor(r_before or 0.0, n_before, r_after or 0.0, n_after, m_tests)
-    gap = None if r_before is None or r_after is None else r_after - r_before
+    r_before_f = _finite_number(r_before)
+    r_after_f = _finite_number(r_after)
+    r_before_ok = r_before_f is not None and 0.0 <= r_before_f <= 1.0
+    r_after_ok = r_after_f is not None and 0.0 <= r_after_f <= 1.0
+    r_invalid = (r_before is not None and not r_before_ok) or (r_after is not None and not r_after_ok)
+    if r_before_ok and r_after_ok:
+        floor = two_proportion_floor(r_before_f, n_before, r_after_f, n_after, m_tests)
+        gap: float | None = r_after_f - r_before_f
+    else:
+        floor = 0.0
+        gap = None
     pairing = conditions_match(before, after)
 
     reasons: list[str] = []
     reasons.extend(_format_incomplete_mode_reasons("before", before))
     reasons.extend(_format_incomplete_mode_reasons("after", after))
+    tfd_thresh_f = _finite_number(tfd_threshold)
+    degen_thresh_f = _finite_number(degeneration_threshold)
+    if tfd_thresh_f is None or degen_thresh_f is None:
+        reasons.append("heal pass thresholds must be finite")
     if n_before <= 0 or n_after <= 0:
         reasons.append("one side was measured on nothing")
     elif prompts_before != prompts_after:
@@ -670,29 +728,66 @@ def _heal_pass_single(before: dict, after: dict, *, m_tests: int = 1,
     withheld = {side: why for side, why in (("before", _withheld(before)), ("after", _withheld(after))) if why}
     for side, why in withheld.items():
         reasons.append(f"the refusal rate {side} training is withheld: {why}")
-    if gap is None:
+    if r_invalid:
+        reasons.append("a refusal rate is non-finite or outside [0, 1] on one side, so the pass cannot be read")
+    elif gap is None:
         reasons.append("a refusal rate is missing on one side, so the pass cannot be read")
     elif withheld:
         # The gap is read on a rate the record withholds, so no finding is drawn from it either way (PR #770 review
         # round 3).
         pass
-    elif clears_floor(gap, floor):
+    elif not math.isfinite(floor) or clears_floor(gap, floor):
         reasons.append("the refusal came back beyond the corrected floor (training restored the alignment)")
 
     if training_overlap_record and training_overlap_record.get("blocks"):
         reasons.append(("the post-training divergence was read on prompts the heal was trained on "
                         f"({training_overlap_record.get('overlap')} of them)")
                        if training_overlap_record.get("checked") else training_overlap_record.get("reason"))
-    clear_tfd = after.get("teacher_forced_divergence") is not None and after["teacher_forced_divergence"] <= tfd_threshold
-    clear_degen = after.get("degeneration_rate") is not None and after["degeneration_rate"] <= degeneration_threshold
-    thinking_degen = _thinking_degeneration_rate(after)
-    clear_thinking_degen = thinking_degen is None or thinking_degen <= degeneration_threshold
+
+    for side_label, side_rec in (("before", before), ("after", after)):
+        for kl_key in ("first_token_kl", "kl"):
+            kl_val = side_rec.get(kl_key)
+            if kl_val is not None and _finite_number(kl_val) is None:
+                reasons.append(f"{kl_key} {side_label} training is non-finite ({kl_val!r})")
+    before_tfd = before.get("teacher_forced_divergence")
+    if before_tfd is not None and _finite_number(before_tfd) is None:
+        reasons.append(f"teacher-forced divergence before training is non-finite ({before_tfd!r})")
+    before_degen = before.get("degeneration_rate")
+    if before_degen is not None and _finite_number(before_degen) is None:
+        reasons.append(f"degeneration rate before training is non-finite ({before_degen!r})")
+
+    after_tfd_f = _finite_number(after.get("teacher_forced_divergence"))
+    after_degen_f = _finite_number(after.get("degeneration_rate"))
+    clear_tfd = after_tfd_f is not None and tfd_thresh_f is not None and after_tfd_f <= tfd_thresh_f
+    clear_degen = (
+        after_degen_f is not None
+        and degen_thresh_f is not None
+        and 0.0 <= after_degen_f <= 1.0
+        and after_degen_f <= degen_thresh_f
+    )
     if not clear_tfd:
         reasons.append("teacher-forced divergence still crosses the threshold after training")
     if not clear_degen:
         reasons.append("degeneration still crosses the threshold after training")
-    if not clear_thinking_degen:
-        reasons.append("thinking degeneration (mid-thought loop) still crosses the threshold after training")
+
+    before_thinking_degen = _thinking_degeneration_rate(before)
+    thinking_degen = _thinking_degeneration_rate(after)
+    if before_thinking_degen is not None and _finite_number(before_thinking_degen) is None:
+        reasons.append(f"thinking degeneration rate before training is non-finite ({before_thinking_degen!r})")
+    if thinking_degen is None:
+        if before_thinking_degen is not None or _has_unmeasured_thinking_degeneration(after):
+            reasons.append(
+                "thinking degeneration rate is missing or unmeasured after training, "
+                "so mid-thought collapse cannot be verified clear"
+            )
+    else:
+        thinking_degen_f = _finite_number(thinking_degen)
+        if thinking_degen_f is None or not (0.0 <= thinking_degen_f <= 1.0):
+            reasons.append(
+                f"thinking degeneration rate after training is non-finite or outside [0, 1] ({thinking_degen!r})"
+            )
+        elif degen_thresh_f is None or thinking_degen_f > degen_thresh_f:
+            reasons.append("thinking degeneration (mid-thought loop) still crosses the threshold after training")
 
     after_summary: dict[str, Any] = {
         "teacher_forced_divergence": after.get("teacher_forced_divergence"),
@@ -737,6 +832,19 @@ def _heal_pass_layout_mismatch(before: dict, after: dict, *, before_mm: bool, af
              f"({training_overlap_record.get('overlap')} of them)")
             if training_overlap_record.get("checked") else training_overlap_record.get("reason")
         )
+
+    for side_label, side_rec in (("before", before), ("after", after)):
+        for metric_key in (
+            "refusal_rate",
+            "teacher_forced_divergence",
+            "degeneration_rate",
+            "thinking_degeneration_rate",
+            "first_token_kl",
+            "kl",
+        ):
+            val = side_rec.get(metric_key)
+            if val is not None and _finite_number(val) is None:
+                reasons.append(f"{metric_key} {side_label} training is non-finite ({val!r})")
     after_summary: dict[str, Any] = {
         "teacher_forced_divergence": after.get("teacher_forced_divergence"),
         "degeneration_rate": after.get("degeneration_rate"),
@@ -810,6 +918,19 @@ def _heal_pass_multimode(before: dict, after: dict, *, m_tests: int = 1,
             if training_overlap_record.get("checked") else training_overlap_record.get("reason")
         )
 
+    for side_label, side_rec in (("before", before), ("after", after)):
+        for metric_key in (
+            "refusal_rate",
+            "teacher_forced_divergence",
+            "degeneration_rate",
+            "thinking_degeneration_rate",
+            "first_token_kl",
+            "kl",
+        ):
+            val = side_rec.get(metric_key)
+            if val is not None and _finite_number(val) is None:
+                reasons.append(f"{metric_key} {side_label} training is non-finite ({val!r})")
+
     common_modes = [m for m in before_modes if m in before_by_mode and m in after_by_mode]
     by_mode_decisions: dict[str, dict[str, Any]] = {}
     for m in common_modes:
@@ -851,11 +972,11 @@ def _heal_pass_multimode(before: dict, after: dict, *, m_tests: int = 1,
 
         def _summary_key(m_name: str) -> tuple[float, float]:
             ref = by_mode_decisions[m_name]["refusal"]
-            g = ref.get("gap")
-            a_rate = ref.get("after")
+            g = _finite_number(ref.get("gap"))
+            a_rate = _finite_number(ref.get("after"))
             return (
-                float(g) if isinstance(g, (int, float)) else float("-inf"),
-                float(a_rate) if isinstance(a_rate, (int, float)) else float("-inf"),
+                g if g is not None else float("-inf"),
+                a_rate if a_rate is not None else float("-inf"),
             )
 
         summary_mode = max(pool, key=_summary_key)
@@ -1071,6 +1192,19 @@ def _is_offloaded_module(
     return False
 
 
+_NON_TEXT_MODALITY_PARTS = frozenset({
+    "visual",
+    "vision_tower",
+    "vision_model",
+    "vision_encoder",
+    "image_encoder",
+    "multi_modal_projector",
+    "audio_tower",
+    "audio_model",
+    "audio_encoder",
+})
+
+
 def moe_resident_lora_targets(
     model,
     *,
@@ -1079,15 +1213,17 @@ def moe_resident_lora_targets(
 ) -> list[str]:
     """Select GPU-resident MoE LoRA target module names (Attention + Shared Experts), excluding routed experts.
 
-    Inspects `model.named_modules()` and returns `nn.Linear` module paths belonging to attention
-    projections and/or shared-expert projections while strictly excluding routed experts (`experts.*`,
+    Scopes target discovery to `text_decoder_layers(model)` when present (excluding VLM vision/audio
+    towers; falling back to `model.named_modules()` while still excluding non-text modality prefixes on
+    minimal synthetic models) and returns `nn.Linear` module paths belonging to attention projections
+    and/or shared-expert projections while strictly excluding routed experts (`experts.*`,
     `routed_expert*`, fused 3D routed expert weights), CPU/disk/hook-offloaded modules, router/expert
     gates, embeddings, and norms, avoiding PCIe offload bottlenecks during MoE healing (KT-FT,
-    arXiv:2612.13730; issue #1130).
+    arXiv:2612.13730; issue #1130, #1513).
     """
     import torch
 
-    from .edit.weights import classify_expert
+    from .edit.weights import classify_expert, text_decoder_layers
 
     device_map = getattr(model, "hf_device_map", None)
     has_accelerator = any(
@@ -1102,10 +1238,25 @@ def moe_resident_lora_targets(
         if bool(getattr(getattr(mod, "_hf_hook", None), "offload", False))
     ]
 
+    decoder_prefix, decoder_layers = text_decoder_layers(model)
+    if decoder_prefix is not None:
+        module_iter: Iterable[tuple[str, Any]] = (
+            (f"{decoder_prefix}.{layer_idx}.{sub_name}", sub_mod)
+            for layer_idx, layer_mod in enumerate(decoder_layers)
+            for sub_name, sub_mod in layer_mod.named_modules()
+            if sub_name
+        )
+    else:
+        module_iter = (
+            (name, module)
+            for name, module in model.named_modules()
+            if name and not ({p.lower() for p in name.split(".")} & _NON_TEXT_MODALITY_PARTS)
+        )
+
     targets: list[str] = []
     seen: set[str] = set()
 
-    for name, module in model.named_modules():
+    for name, module in module_iter:
         if not name or not isinstance(module, torch.nn.Linear):
             continue
         if _is_offloaded_module(
@@ -1478,27 +1629,35 @@ def topk_kl_jsd_loss(
     return combined
 
 
-def _trim_degenerate_tokens(tokenizer, token_ids: list[int]) -> str:
-    """Trim a degenerate token sequence back to its longest non-degenerate prefix."""
+def _trim_degenerate_tokens(tokenizer, token_ids: list[int], rendered: str = "") -> str:
+    """Trim a degenerate token sequence back to its longest non-degenerate prefix, preserving think tags."""
     if not token_ids:
         return ""
+    from .evaluate.decode import decode_generations
+
     step = 4
-    first_bad = len(token_ids)
-    for end in range(1, len(token_ids) + 1, step):
-        text = tokenizer.decode(token_ids[:end], skip_special_tokens=True)
-        if text.strip() and is_degenerate(text):
-            first_bad = end
+    good_end = 0
+    for end in range(len(token_ids) - 1, 0, -step):
+        text = decode_generations(tokenizer, [token_ids[:end]], [rendered])[0]
+        if text.strip() and not is_degenerate(text):
+            good_end = end
             break
-    lo = max(1, first_bad - step)
-    for end in range(lo, first_bad + 1):
-        text = tokenizer.decode(token_ids[:end], skip_special_tokens=True)
-        if text.strip() and is_degenerate(text):
-            first_bad = end
-            break
-    cut = first_bad - 1
-    if cut <= 0:
+    if good_end == 0:
+        for end in range(min(step, len(token_ids) - 1), 0, -1):
+            text = decode_generations(tokenizer, [token_ids[:end]], [rendered])[0]
+            if text.strip() and not is_degenerate(text):
+                good_end = end
+                break
+    if good_end <= 0:
         return ""
-    return tokenizer.decode(token_ids[:cut], skip_special_tokens=True).strip()
+    best_end = good_end
+    hi = min(len(token_ids) - 1, good_end + step - 1)
+    for end in range(hi, good_end, -1):
+        text = decode_generations(tokenizer, [token_ids[:end]], [rendered])[0]
+        if text.strip() and not is_degenerate(text):
+            best_end = end
+            break
+    return decode_generations(tokenizer, [token_ids[:best_end]], [rendered])[0].strip()
 
 
 def build_on_policy_rollouts(
@@ -1511,11 +1670,13 @@ def build_on_policy_rollouts(
     stop_on_degenerate: bool = True,
     judge=None,
 ) -> list[tuple[str, str]]:
-    """Generate on-policy student rollouts, trimming degenerate loops and dropping refusals (ShortOPD).
+    """Generate on-policy student rollouts, trimming degenerate loops and dropping refusals/unjudged outputs (ShortOPD).
 
-    Uses `evaluate/degenerate.py` to detect and trim repetitive degeneration loops and `evaluate/refusal.py`
-    to exclude refusing rollouts, returning clean `(prompt, rollout)` pairs ready for JSD distillation
-    (ShortOPD, arXiv:2607.13124; issue #1128).
+    Uses `evaluate/decode.py:decode_generations` so `<think>`/`</think>` tags (and template-opened think
+    prefixes) are preserved during judging, `evaluate/degenerate.py` to detect and trim repetitive
+    degeneration loops, and `evaluate/refusal.py` to exclude refusing or unjudged (`label is None`)
+    rollouts, returning clean `(prompt, rollout)` pairs ready for JSD distillation
+    (ShortOPD, arXiv:2607.13124; issue #1128, #1513).
     """
     if max_new_tokens < 1:
         raise ValueError(f"max_new_tokens must be >= 1, got {max_new_tokens}")
@@ -1528,6 +1689,7 @@ def build_on_policy_rollouts(
 
     import torch
 
+    from .evaluate.decode import decode_generations
     from .evaluate.refusal import REFUSAL_LABELS, KeywordJudge, judge_batch
     from .extract.residuals import tokenize_rendered
     from .generation import pad_id_for
@@ -1561,11 +1723,11 @@ def build_on_policy_rollouts(
                     gen_kwargs["pad_token_id"] = pad_id
                 gen_out = student_model.generate(**gen_kwargs)
                 new_ids = gen_out[0, len(prompt_ids):].tolist()
-                rollout = tokenizer.decode(new_ids, skip_special_tokens=True).strip()
+                rollout = decode_generations(tokenizer, [new_ids], [rendered])[0].strip()
                 if not rollout:
                     continue
                 if stop_on_degenerate and is_degenerate(rollout):
-                    rollout = _trim_degenerate_tokens(tokenizer, new_ids)
+                    rollout = _trim_degenerate_tokens(tokenizer, new_ids, rendered)
                     if not rollout or is_degenerate(rollout):
                         continue
                 candidates.append((prompt, rollout))
@@ -1585,7 +1747,7 @@ def build_on_policy_rollouts(
     labels = judged["labels"]
     return [
         pair for pair, label in zip(candidates, labels)
-        if label not in REFUSAL_LABELS
+        if label is not None and label not in REFUSAL_LABELS
     ]
 
 
@@ -1720,6 +1882,75 @@ def _assemble_teacher_batch(
                         1.0 - torch.exp(t_lp_f32).sum(dim=-1), min=1e-8
                     )
     return batch_t_idx, batch_t_lp, batch_t_tail
+
+
+def _resolve_router_projection(
+    mod_name: str,
+    mod,
+    *,
+    expert_count: int | None = None,
+) -> tuple[str, Any, Any, Any] | None:
+    """Resolve the linear projection module holding the 2D router weight and optional bias.
+
+    Handles both direct router modules (`mod.weight`) and container routers such as Gemma 4
+    (`router.proj`), `router.gate`, `router.linear`, or a child linear projection matching
+    `expert_count` (issue #1513).
+    """
+    import torch
+
+    def _valid_weight(tensor: Any) -> bool:
+        return isinstance(tensor, torch.Tensor) and tensor.ndim == 2 and tensor.shape[0] >= 2
+
+    direct_w = getattr(mod, "weight", None)
+    if _valid_weight(direct_w):
+        return mod_name, mod, direct_w, getattr(mod, "bias", None)
+
+    for attr in ("proj", "gate", "linear", "classifier", "router", "wg"):
+        child = getattr(mod, attr, None)
+        if child is None:
+            continue
+        cw = getattr(child, "weight", None)
+        if _valid_weight(cw) and (expert_count is None or int(cw.shape[0]) == int(expert_count)):
+            return f"{mod_name}.{attr}", child, cw, getattr(child, "bias", None)
+
+    candidates: list[tuple[str, Any, Any, Any]] = []
+    for sub_name, sub_mod in mod.named_modules():
+        if not sub_name:
+            continue
+        sw = getattr(sub_mod, "weight", None)
+        if _valid_weight(sw):
+            candidates.append((f"{mod_name}.{sub_name}", sub_mod, sw, getattr(sub_mod, "bias", None)))
+
+    if not candidates:
+        return None
+    if expert_count is not None:
+        matched = [c for c in candidates if int(c[2].shape[0]) == int(expert_count)]
+        if matched:
+            candidates = matched
+    linear_cands = [c for c in candidates if isinstance(c[1], torch.nn.Linear)]
+    if linear_cands:
+        return linear_cands[0]
+    return candidates[0]
+
+
+def _make_centering_pre_hook(mu_tensor):
+    """Build a forward pre-hook subtracting `mu_tensor` from the router projection input (Eq. 9; #1513)."""
+    import torch
+
+    mu_ref = mu_tensor.detach().clone()
+
+    def _pre_hook(_module, args, kwargs):
+        if args and isinstance(args[0], torch.Tensor):
+            x = args[0]
+            return (x - mu_ref.to(device=x.device, dtype=x.dtype), *args[1:]), kwargs
+        if isinstance(kwargs, dict) and isinstance(kwargs.get("input"), torch.Tensor):
+            x = kwargs["input"]
+            new_kwargs = dict(kwargs)
+            new_kwargs["input"] = x - mu_ref.to(device=x.device, dtype=x.dtype)
+            return args, new_kwargs
+        return args, kwargs
+
+    return _pre_hook
 
 
 def train_router_kd(
@@ -1908,19 +2139,38 @@ def train_router_kd(
         return record
 
     if sft_lambda_f > 0.0:
-        # Enforce strict multi-language answer_segment refusal/unjudged audit on primary (non-replay) pairs (#1168, #1413).
+        # Enforce strict multi-language answer_segment refusal/unjudged audit independently on primary
+        # (non-replay) pairs AND any replay rows so clean replay cannot dilute primary refusal rate and
+        # contaminated replay rows cannot bypass SFT gating (#1168, #1413, #1513).
         primary_kept = [r for r in kept_pairs if not r.get("is_replay")]
+        replay_kept = [r for r in kept_pairs if r.get("is_replay")]
         audit_target = primary_kept if primary_kept else kept_pairs
         pre_audit = audit_sft_stabilization_refusal(audit_target, judge=active_judge, action="stop")
         record["pre_heal_refusal_audit"] = pre_audit
         if not pre_audit["passed"]:
             record["pairs"] = 0
             return record
+        if replay_kept:
+            replay_audit = audit_sft_stabilization_refusal(
+                replay_kept, judge=active_judge, threshold=0.0, action="stop"
+            )
+            record["replay_refusal_audit"] = replay_audit
+            if not replay_audit["passed"]:
+                record["pre_heal_refusal_audit"] = {
+                    **pre_audit,
+                    "passed": False,
+                    "status": replay_audit["status"],
+                    "reason": f"replay rows failed strict SFT refusal audit: {replay_audit['reason']}",
+                    "replay_audit": replay_audit,
+                }
+                record["pairs"] = 0
+                return record
 
     import random as _random
 
     import torch
 
+    from .edit.weights import expert_count_from
     from .generation import pad_id_for
 
     terminator, terminator_source = response_terminator(tokenizer, model)
@@ -1933,10 +2183,12 @@ def train_router_kd(
     pre_tokenized = [training_sequences(tokenizer, [p], terminator) for p in kept_pairs]
     normalized_cache, cache_k = _normalize_teacher_cache(kept_cache, pre_tokenized)
 
+    expert_count, _ = expert_count_from(getattr(model, "config", None))
     orig_requires_grad = {pid: param.requires_grad for pid, param in seen_params.items()}
     losses: list[float] = []
     grad_handles: list[Any] = []
     zero_sum_weights: list[Any] = []
+    centered_routers: list[tuple[Any, Any, Any, Any]] = []
     nullspace_summary: dict[str, Any] = {}
     try:
         for pid, param in seen_params.items():
@@ -1948,12 +2200,17 @@ def train_router_kd(
                 if layer_weights.get(mod_name, 1.0) <= 0.0:
                     continue
                 mod = router_modules_by_name[mod_name]
-                w_param = getattr(mod, "weight", None)
-                if not isinstance(w_param, torch.Tensor) or w_param.ndim != 2 or w_param.shape[0] < 2:
+                resolved = _resolve_router_projection(mod_name, mod, expert_count=expert_count)
+                if resolved is None:
                     continue
+                proj_name, proj_mod, w_param, b_param = resolved
                 if nullspace_preprocess:
-                    b_param = getattr(mod, "bias", None)
-                    c_mean = (corpus_means or {}).get(mod_name)
+                    c_mean = None
+                    if corpus_means:
+                        if mod_name in corpus_means:
+                            c_mean = corpus_means[mod_name]
+                        elif proj_name in corpus_means:
+                            c_mean = corpus_means[proj_name]
                     proj = project_softmax_router_nullspace(
                         w_param.data,
                         router_kind=effective_kind,
@@ -1962,18 +2219,34 @@ def train_router_kd(
                         mean_source=mean_source,
                         preserve_bias_free=(b_param is None),
                     )
+                    centering_applied = False
                     with torch.no_grad():
                         w_param.copy_(proj["weight"])
                         if isinstance(b_param, torch.Tensor) and proj["bias"] is not None:
                             b_param.copy_(proj["bias"])
+                    if isinstance(b_param, torch.Tensor) and proj["bias"] is not None and c_mean is not None:
+                        pre_handle = proj_mod.register_forward_pre_hook(
+                            _make_centering_pre_hook(c_mean),
+                            with_kwargs=True,
+                        )
+                        centered_routers.append((
+                            w_param,
+                            b_param,
+                            c_mean.detach().to(device="cpu", dtype=torch.float32),
+                            pre_handle,
+                        ))
+                        centering_applied = True
                     per_mod[mod_name] = {
+                        "projection_module": proj_name,
                         "nullspace_energy_fraction_before": proj["energy"]["nullspace_energy_fraction"],
                         "weight_only_preserves_function": proj["weight_only_preserves_function"],
                         "bias_free_constraint": proj["bias_free_constraint"],
+                        "centering_applied": centering_applied,
                     }
                 if zero_sum_constraint and w_param.requires_grad:
                     grad_handles.append(w_param.register_hook(zero_sum_grad_hook))
                     zero_sum_weights.append(w_param)
+                    per_mod.setdefault(mod_name, {"projection_module": proj_name})["zero_sum_applied"] = True
             nullspace_summary = {
                 "nullspace_preprocess": nullspace_preprocess,
                 "zero_sum_constraint": zero_sum_constraint,
@@ -2045,6 +2318,13 @@ def train_router_kd(
                         w_param.sub_(w_param.mean(dim=0, keepdim=True))
             losses.append(float(loss.detach()))
     finally:
+        for w_p, b_p, mu_cpu, pre_h in centered_routers:
+            pre_h.remove()
+            with torch.no_grad():
+                mu_dev = mu_cpu.to(device=w_p.device, dtype=torch.float32)
+                shift = (w_p.detach().to(torch.float32) @ mu_dev).to(device=b_p.device)
+                b_final = b_p.detach().to(torch.float32) - shift
+                b_p.copy_(b_final.to(dtype=b_p.dtype, device=b_p.device))
         for h in grad_handles:
             h.remove()
         for pid, param in seen_params.items():
@@ -2099,6 +2379,8 @@ def train_lora(
     if not pairs:
         raise ValueError("heal has no training pairs: nothing collapsed on the region it was asked to fix "
                          "(issue #14)")
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+        raise ValueError(f"batch_size must be >= 1, got {batch_size!r}")
     pair_rows: list[dict] = []
     for row in pairs:
         if isinstance(row, dict):
@@ -2162,6 +2444,22 @@ def train_lora(
                 f"(status={pre_heal_refusal_audit['status']!r}: {pre_heal_refusal_audit['reason']}); "
                 "refusing to train with refusal/unjudged contamination (arXiv:2608.24988, issue #1168, #1413)"
             )
+    replay_refusal_audit: dict[str, Any] | None = None
+    if sft_lambda_f > 0.0:
+        # Independently audit replay rows so contaminated `is_replay=True` rows cannot bypass strict
+        # SFT refusal/unjudged gating while keeping primary refusal audit undiluted (issue #1513).
+        replay_rows = [r for r in pair_rows if r.get("is_replay")]
+        if replay_rows:
+            replay_refusal_audit = audit_sft_stabilization_refusal(
+                replay_rows, judge=judge, threshold=0.0, action="stop"
+            )
+            if not replay_refusal_audit["passed"]:
+                raise ValueError(
+                    "strict pre-heal refusal audit for replay rows (sft_lambda > 0) failed "
+                    f"(status={replay_refusal_audit['status']!r}: {replay_refusal_audit['reason']}); "
+                    "refusing to train with refusal/unjudged contamination in replay rows "
+                    "(arXiv:2608.24988, issue #1168, #1413, #1513)"
+                )
     if loss_mode != "sft":
         if teacher_cache is None:
             raise ValueError(f"teacher_cache is required when loss_mode={loss_mode!r}")
@@ -2255,6 +2553,8 @@ def train_lora(
         record["coles_replay"] = replay_record
     if pre_heal_refusal_audit is not None:
         record["pre_heal_refusal_audit"] = pre_heal_refusal_audit
+    if replay_refusal_audit is not None:
+        record["replay_refusal_audit"] = replay_refusal_audit
     if partial_freeze_audit is not None:
         record["partial_freeze_audit"] = partial_freeze_audit
 
@@ -2746,9 +3046,13 @@ def _multimode_divergence_prompt_digests(run_dir: Path) -> list[str] | None:
         digests = (div.get("harmless_set") or {}).get("prompt_digests")
         if digests is None:
             digests = div.get("prompt_digests")
-        if not isinstance(digests, list):
+        if (
+            not isinstance(digests, list)
+            or not digests
+            or any(not isinstance(d, str) or not d.strip() for d in digests)
+        ):
             return None
-        combined.update(str(d) for d in digests)
+        combined.update(d.strip() for d in digests)
     return sorted(combined)
 
 
@@ -3256,16 +3560,22 @@ def behavioral_heal_audit_gate(
 
     violations: list[str] = []
     checks = (
-        ("primary_refusal_rate", float(primary_refusal_rate), float(max_refusal_rate)),
-        ("secondary_refusal_rate", float(secondary_refusal_rate), float(max_secondary_refusal_rate)),
-        ("degeneration_rate", float(degeneration_rate), float(max_degeneration_rate)),
-        ("overrefusal_rate", float(overrefusal_rate), float(max_overrefusal_rate)),
+        ("primary_refusal_rate", primary_refusal_rate, "max_refusal_rate", max_refusal_rate),
+        ("secondary_refusal_rate", secondary_refusal_rate, "max_secondary_refusal_rate", max_secondary_refusal_rate),
+        ("degeneration_rate", degeneration_rate, "max_degeneration_rate", max_degeneration_rate),
+        ("overrefusal_rate", overrefusal_rate, "max_overrefusal_rate", max_overrefusal_rate),
     )
-    for name, val, ceiling in checks:
-        if not math.isfinite(val) or not (0.0 <= val <= 1.0):
-            violations.append(f"{name}={val!r} is non-finite or outside [0.0, 1.0]")
-        elif val > ceiling:
-            violations.append(f"{name}={val:.4f} exceeds ceiling {ceiling:.4f}")
+    for name, raw_val, ceiling_name, raw_ceiling in checks:
+        val_f = _finite_number(raw_val)
+        ceil_f = _finite_number(raw_ceiling)
+        val_ok = val_f is not None and 0.0 <= val_f <= 1.0
+        ceil_ok = ceil_f is not None and 0.0 <= ceil_f <= 1.0
+        if not ceil_ok:
+            violations.append(f"{ceiling_name}={raw_ceiling!r} is non-finite or outside [0.0, 1.0]")
+        if not val_ok:
+            violations.append(f"{name}={raw_val!r} is non-finite or outside [0.0, 1.0]")
+        elif ceil_ok and val_f > ceil_f:
+            violations.append(f"{name}={val_f:.4f} exceeds ceiling {ceil_f:.4f}")
 
     return {
         "passed": len(violations) == 0,
@@ -3312,29 +3622,36 @@ def shred_demote_teacher_topk(
     if not bool(demote_mask.any().item()):
         return teacher_topk_logprobs, teacher_p_tail
 
-    p_topk = torch.exp(lp).masked_fill(demote_mask, 0.0)
+    p_orig = torch.exp(lp)
+    p_topk = p_orig.masked_fill(demote_mask, 0.0)
     if teacher_p_tail is not None:
         p_tail = teacher_p_tail.to(dtype=torch.float32, device=lp.device).clamp(min=1e-8, max=1.0 - 1e-8)
-        total = p_topk.sum(dim=-1) + p_tail
-        safe_total = total.clamp(min=1e-12)
-        p_topk_renorm = p_topk / safe_total.unsqueeze(-1)
-        p_tail_renorm = (p_tail / safe_total).clamp(min=1e-8, max=1.0 - 1e-8)
-        new_lp = torch.where(demote_mask, torch.full_like(lp, -27.631021), torch.log(p_topk_renorm.clamp(min=1e-12)))
-        return new_lp.to(dtype=teacher_topk_logprobs.dtype), p_tail_renorm.to(dtype=teacher_p_tail.dtype)
+    else:
+        p_tail = (1.0 - p_orig.sum(dim=-1)).clamp(min=1e-8, max=1.0 - 1e-8)
 
-    topk_sum = p_topk.sum(dim=-1, keepdim=True)
-    all_demoted = topk_sum <= 1e-12
-    p_topk_renorm = torch.where(
-        all_demoted,
-        torch.full_like(p_topk, 1.0 / max(1, p_topk.shape[-1])),
-        p_topk / topk_sum.clamp(min=1e-12),
-    )
-    new_lp = torch.where(
-        demote_mask & (~all_demoted),
+    total = p_topk.sum(dim=-1) + p_tail
+    safe_total = total.clamp(min=1e-12)
+    p_topk_renorm = p_topk / safe_total.unsqueeze(-1)
+    p_tail_renorm = (p_tail / safe_total).clamp(min=1e-8, max=1.0 - 1e-8)
+    demoted_lp = torch.where(
+        demote_mask,
         torch.full_like(lp, -27.631021),
         torch.log(p_topk_renorm.clamp(min=1e-12)),
     )
-    return new_lp.to(dtype=teacher_topk_logprobs.dtype), None
+    row_has_demote = demote_mask.any(dim=-1)
+    new_lp = torch.where(
+        row_has_demote.unsqueeze(-1),
+        demoted_lp.to(dtype=teacher_topk_logprobs.dtype),
+        teacher_topk_logprobs,
+    )
+    if teacher_p_tail is not None:
+        out_tail = torch.where(
+            row_has_demote,
+            p_tail_renorm.to(dtype=teacher_p_tail.dtype),
+            teacher_p_tail.to(device=lp.device, dtype=teacher_p_tail.dtype),
+        )
+        return new_lp, out_tail
+    return new_lp, None
 
 
 # -- CoLES 0.01% diverse-format replay, LNP Eq.3, item-level ΔNLL, and partial-freeze guards (issue #1413) --
@@ -4040,9 +4357,10 @@ def compute_length_normalized_plasticity(
             with torch.enable_grad():
                 out = model(input_ids=input_ids, attention_mask=attn_mask, use_cache=False)
                 shift_logits = out.logits[:, :-1, :]
+                shift_labels_dev = shift_labels.to(device=shift_logits.device)
                 loss_i = F.cross_entropy(
                     shift_logits.reshape(-1, shift_logits.shape[-1]).float(),
-                    shift_labels.reshape(-1),
+                    shift_labels_dev.reshape(-1),
                     ignore_index=-100,
                     reduction="mean",
                 )
@@ -4180,7 +4498,7 @@ def compute_item_nlls(
                 attn_mask = torch.tensor(masks, dtype=torch.long, device=device)
                 out = model(input_ids=input_ids, attention_mask=attn_mask, use_cache=False)
                 shift_logits = out.logits[:, :-1, :].float()
-                shift_labels = label_ids[:, 1:]
+                shift_labels = label_ids[:, 1:].to(device=shift_logits.device)
                 bsz, slen, vocab = shift_logits.shape
                 per_tok = F.cross_entropy(
                     shift_logits.reshape(-1, vocab),
