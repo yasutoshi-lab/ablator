@@ -6123,6 +6123,7 @@ class StrengthSearch:
                 "scored_stop": dict(ms["scored_stop"]) if isinstance(ms.get("scored_stop"), dict) else None,
             }
         return {
+            "base_reading": ("precomputed" if base_readings is not None else "resident"),
             "batch_size": int(self.batch_size),
             "base_quality_ref": dict(self._base_quality_ref) if isinstance(self._base_quality_ref, dict) else None,
             "quality_batch_cache": quality_cache_entries,

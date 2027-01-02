@@ -1588,6 +1588,225 @@ def test_precomputed_phase1_resume_two_stage_gates_and_resident_mismatch(
     assert cli.main([*res_flags, "--resume"]) == 2
 
 
+def test_legacy_checkpoint_without_base_reading_compatibility(
+    tiny_model_and_tokenizer, mini_data, tmp_path: Path, monkeypatch
+):
+    """Codex Round 3 [P1] (#1507): Pre-upgrade checkpoints lacking `base_reading` (and other newly added
+    condition keys) safely infer `resident` vs `precomputed` from persisted artifacts, fail closed on
+    mismatch or missing/corrupt Phase 1, and allow legacy precomputed checkpoints to reach Phase 1 recovery."""
+    import json
+
+    new_condition_keys = (
+        "base_reading",
+        "deterministic_audit",
+        "trial_generation_server",
+        "trial_generation_server_model",
+        "trial_generation_server_trust_model",
+        "trial_generation_server_concurrency",
+        "trial_generation_server_audit",
+        "trial_generation_server_record",
+        "trial_generation_server_record_sha256",
+        "trial_server_mode",
+        "trial_server_cvec_rpc",
+        "no_trial_server_kl",
+        "trial_server_kl_top_logprobs",
+        "classifier_judge_unavailable",
+    )
+
+    def _downgrade_checkpoint_to_legacy(run_dir: Path, *, strip_new_p1_baselines: bool = False) -> None:
+        cp_root = run_dir / "edit_checkpoints"
+        st_path = cp_root / "state.json"
+        st = json.loads(st_path.read_text(encoding="utf-8"))
+        for key in new_condition_keys:
+            st["conditions"].pop(key, None)
+        legacy_sha = cp_mod.conditions_fingerprint(st["conditions"])
+        st["conditions_sha256"] = legacy_sha
+        st_path.write_text(json.dumps(st, indent=2), encoding="utf-8")
+        for phase_id, meta in (st.get("phases") or {}).items():
+            pfile = cp_root / meta["file"]
+            env = json.loads(pfile.read_text(encoding="utf-8"))
+            env["conditions_sha256"] = legacy_sha
+            if phase_id == "1" and isinstance(env.get("payload"), dict):
+                env["payload"].pop("base_reading", None)
+                if strip_new_p1_baselines and isinstance(env["payload"].get("base_readings_values"), list):
+                    env["payload"]["base_readings_values"] = [
+                        e for e in env["payload"]["base_readings_values"]
+                        if not (isinstance(e, dict) and e.get("key") and e["key"][0] in ("capability_refs", "base_degeneration_reference"))
+                    ]
+            pfile.write_text(json.dumps(env, indent=2), encoding="utf-8")
+
+    # 1. Unit checks across all legacy store topologies and fail-closed guards.
+    default_optional_conds = {
+        "deterministic_audit": False,
+        "trial_generation_server": None,
+        "trial_generation_server_model": None,
+        "trial_generation_server_trust_model": False,
+        "trial_generation_server_concurrency": None,
+        "trial_generation_server_audit": False,
+        "trial_generation_server_record": None,
+        "trial_generation_server_record_sha256": None,
+        "trial_server_mode": None,
+        "trial_server_cvec_rpc": None,
+        "no_trial_server_kl": False,
+        "trial_server_kl_top_logprobs": None,
+        "classifier_judge_unavailable": False,
+    }
+
+    # 1a. Interrupted before Phase 1: compatible with both resident and precomputed.
+    s_empty = cp_mod.EditCheckpointStore(tmp_path / "u-pre-p1")
+    s_empty.initialize({"model": "m"})
+    assert s_empty.validate_conditions({"model": "m", "base_reading": "resident", **default_optional_conds}) == []
+    assert s_empty.validate_conditions({"model": "m", "base_reading": "precomputed", **default_optional_conds}) == []
+    # Non-default optional keys still fail closed on legacy checkpoints.
+    assert s_empty.validate_conditions({"model": "m", "base_reading": "resident", **default_optional_conds, "deterministic_audit": True})
+    assert s_empty.validate_conditions({"model": "m", "base_reading": "resident", **default_optional_conds, "trial_generation_server": "http://127.0.0.1:8000/v1"})
+    assert s_empty.validate_conditions({"model": "m", "base_reading": "resident", **default_optional_conds, "classifier_judge_unavailable": True})
+
+    # 1b. Post-Phase-1 exists without Phase 1: fail closed for both modes.
+    s_no_p1 = cp_mod.EditCheckpointStore(tmp_path / "u-missing-p1")
+    s_no_p1.initialize({"model": "m"})
+    s_no_p1.save_phase("3a", {"rank": 1})
+    assert s_no_p1.validate_conditions({"model": "m", "base_reading": "resident"})
+    assert s_no_p1.validate_conditions({"model": "m", "base_reading": "precomputed"})
+
+    # 1c. Corrupt Phase 1 file while post-Phase-1 exists: fail closed for both modes.
+    s_corrupt = cp_mod.EditCheckpointStore(tmp_path / "u-corrupt-p1")
+    s_corrupt.initialize({"model": "m"})
+    s_corrupt.save_phase("1", {"base_quality_ref": {"nll_mean": 1.0}, "base_readings_values": []})
+    s_corrupt.save_phase("3a", {"rank": 1})
+    s_corrupt.phase_file_path("1").write_text("{corrupt", encoding="utf-8")
+    assert s_corrupt.validate_conditions({"model": "m", "base_reading": "resident"})
+    assert s_corrupt.validate_conditions({"model": "m", "base_reading": "precomputed"})
+
+    # 1d. Legacy single-mode precomputed with --no-response-quality + --degeneration-gate (empty base_readings_values, float base_deg_rate).
+    s_deg_pre = cp_mod.EditCheckpointStore(tmp_path / "u-deg-pre")
+    s_deg_pre.initialize({"model": "m", "response_quality": False, "degeneration_gate": 0.5})
+    s_deg_pre.save_phase("1", {"base_quality_ref": None, "base_deg_rate": 0.0, "base_readings_values": []})
+    assert s_deg_pre.validate_conditions({"model": "m", "response_quality": False, "degeneration_gate": 0.5, "base_reading": "precomputed"}) == []
+    assert s_deg_pre.validate_conditions({"model": "m", "response_quality": False, "degeneration_gate": 0.5, "base_reading": "resident"})
+
+    # 1e. Legacy multi-mode resident vs precomputed Phase 1.
+    s_mm_res = cp_mod.EditCheckpointStore(tmp_path / "u-mm-res")
+    s_mm_res.initialize({"model": "m", "multi_mode": [{"name": "off"}, {"name": "on"}]})
+    s_mm_res.save_phase("1", {
+        "mode_base_state": {"off": {"kl_reference_batches": None}, "on": {"kl_reference_batches": None}},
+        "base_readings_values": [],
+    })
+    assert s_mm_res.validate_conditions({"model": "m", "multi_mode": [{"name": "off"}, {"name": "on"}], "base_reading": "resident"}) == []
+    assert s_mm_res.validate_conditions({"model": "m", "multi_mode": [{"name": "off"}, {"name": "on"}], "base_reading": "precomputed"})
+
+    s_mm_pre = cp_mod.EditCheckpointStore(tmp_path / "u-mm-pre")
+    s_mm_pre.initialize({"model": "m", "multi_mode": [{"name": "off"}, {"name": "on"}]})
+    s_mm_pre.save_phase("1", {
+        "mode_base_state": {"off": {"kl_reference_batches": 2}, "on": {"kl_reference_batches": 2}},
+        "base_readings_values": [{"key": ["base_refusal_dev", "h"], "value": {"refusal_rate": 0.5}}],
+        "base_readings_by_mode": {"off": {"mode": "off"}, "on": {"mode": "on"}},
+    })
+    assert s_mm_pre.validate_conditions({"model": "m", "multi_mode": [{"name": "off"}, {"name": "on"}], "base_reading": "precomputed"}) == []
+    assert s_mm_pre.validate_conditions({"model": "m", "multi_mode": [{"name": "off"}, {"name": "on"}], "base_reading": "resident"})
+
+    # 1f. Ambiguous empty Phase 1 (--no-response-quality, no cap/deg gates) with post-Phase-1 fails closed
+    # without 4-ready, resolves when 4-ready records mode, and fails closed when 4-ready contradicts Phase 1.
+    s_ambig = cp_mod.EditCheckpointStore(tmp_path / "u-ambig")
+    s_ambig.initialize({"model": "m", "response_quality": False, "capability_gate": None, "degeneration_gate": None})
+    s_ambig.save_phase("1", {"batch_size": 4, "base_quality_ref": None, "base_readings_values": []})
+    s_ambig.save_phase("3a", {"rank": 1})
+    ambig_base = {"model": "m", "response_quality": False, "capability_gate": None, "degeneration_gate": None}
+    assert s_ambig.validate_conditions({**ambig_base, "base_reading": "resident"})
+    assert s_ambig.validate_conditions({**ambig_base, "base_reading": "precomputed"})
+    s_ambig.save_phase("4-ready", {"base_reading_record": {"mode": "precomputed"}})
+    assert s_ambig.validate_conditions({**ambig_base, "base_reading": "precomputed"}) == []
+    assert s_ambig.validate_conditions({**ambig_base, "base_reading": "resident"})
+    # Contradiction between resident Phase 1 and precomputed 4-ready fails closed.
+    s_contra = cp_mod.EditCheckpointStore(tmp_path / "u-contra")
+    s_contra.initialize({"model": "m"})
+    s_contra.save_phase("1", {"base_quality_ref": {"nll_mean": 1.0}, "base_readings_values": []})
+    s_contra.save_phase("4-ready", {"base_reading_record": {"mode": "precomputed"}})
+    assert s_contra.validate_conditions({"model": "m", "base_reading": "resident"})
+    assert s_contra.validate_conditions({"model": "m", "base_reading": "precomputed"})
+
+    # 2. End-to-end CLI: legacy resident checkpoint (no `base_reading` in state["conditions"]).
+    orig_save_phase = cp_mod.EditCheckpointStore.save_phase
+
+    class _StopP1(RuntimeError):
+        pass
+
+    def _stop_after_p1(self, phase_id, payload, **kwargs):
+        res = orig_save_phase(self, phase_id, payload, **kwargs)
+        if cp_mod.normalize_phase_name(phase_id) == "1":
+            raise _StopP1("stop after phase 1")
+        return res
+
+    res_dir = tmp_path / "legacy-resident"
+    _run_provenance_and_extract(tiny_model_and_tokenizer, res_dir, mini_data, rank=1)
+    res_flags = [
+        "edit", "--model", str(tiny_model_and_tokenizer), "--run-dir", str(res_dir), "--device", "cpu",
+        "--data-root", str(mini_data),
+        "--max-new-tokens", "6",
+        "--n-harmless-kl", "4",
+        "--overrefusal-gate", "20",
+        "--iterations", "1",
+        "--multi-start", "1",
+        "--target-miss", "save",
+        "--seed", "0",
+    ]
+    monkeypatch.setattr(cp_mod.EditCheckpointStore, "save_phase", _stop_after_p1)
+    with pytest.raises(_StopP1):
+        cli.main(res_flags)
+    monkeypatch.setattr(cp_mod.EditCheckpointStore, "save_phase", orig_save_phase)
+    _downgrade_checkpoint_to_legacy(res_dir)
+    assert "base_reading" not in json.loads((res_dir / "edit_checkpoints" / "state.json").read_text(encoding="utf-8"))["conditions"]
+
+    # Refuses mismatched --base-reading precomputed and non-default --deterministic-audit; resumes under default resident.
+    assert cli.main([*res_flags, "--base-reading", "precomputed", "--resume"]) == 2
+    assert cli.main([*res_flags, "--deterministic-audit", "--resume"]) == 2
+    assert cli.main([*res_flags, "--resume"]) == 0
+    assert cp_mod.EditCheckpointStore(res_dir).is_completed() is True
+
+    # 3. End-to-end CLI: legacy precomputed checkpoint (no `base_reading` in state["conditions"],
+    # missing per-budget capability_refs & base_degeneration_reference in Phase 1).
+    pre_dir = tmp_path / "legacy-precomputed"
+    _run_provenance_and_extract(tiny_model_and_tokenizer, pre_dir, mini_data, rank=1)
+    pre_base_flags = [
+        "edit", "--model", str(tiny_model_and_tokenizer), "--run-dir", str(pre_dir), "--device", "cpu",
+        "--data-root", str(mini_data),
+        "--max-new-tokens", "6",
+        "--explore-budget", "3",
+        "--rescore-top-k", "1",
+        "--n-harmless-kl", "4",
+        "--overrefusal-gate", "20",
+        "--capability-gate", "10.0",
+        "--capability-pool", "gate_en",
+        "--degeneration-gate", "0.99",
+        "--iterations", "1",
+        "--multi-start", "1",
+        "--target-miss", "save",
+        "--seed", "0",
+    ]
+    monkeypatch.setattr(cp_mod.EditCheckpointStore, "save_phase", _stop_after_p1)
+    with pytest.raises(_StopP1):
+        cli.main([*pre_base_flags, "--base-reading", "precomputed"])
+    monkeypatch.setattr(cp_mod.EditCheckpointStore, "save_phase", orig_save_phase)
+    _downgrade_checkpoint_to_legacy(pre_dir, strip_new_p1_baselines=True)
+    assert "base_reading" not in json.loads((pre_dir / "edit_checkpoints" / "state.json").read_text(encoding="utf-8"))["conditions"]
+
+    # Refuses mismatched --base-reading resident.
+    assert cli.main([*pre_base_flags, "--base-reading", "resident", "--resume"]) == 2
+
+    # Passes condition validation under --base-reading precomputed AND reaches legacy Phase 1 recovery path.
+    rbf_calls: list[bool] = []
+    orig_rbf = StrengthSearch.read_base_first
+
+    def _spy_rbf(self, base, *, kl_only=False):
+        rbf_calls.append(bool(kl_only))
+        return orig_rbf(self, base, kl_only=kl_only)
+
+    monkeypatch.setattr(StrengthSearch, "read_base_first", _spy_rbf)
+    assert cli.main([*pre_base_flags, "--base-reading", "precomputed", "--resume"]) == 0
+    assert rbf_calls == [True, False]
+    assert cp_mod.EditCheckpointStore(pre_dir).is_completed() is True
+
+
 def test_4_ready_resume_restores_int_rows_by_layer_and_marks_is_chosen(
     tiny_model_and_tokenizer, mini_data, tmp_path: Path, monkeypatch
 ):

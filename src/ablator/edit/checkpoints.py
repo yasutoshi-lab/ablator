@@ -791,6 +791,173 @@ class EditCheckpointStore:
         state = self._state if self._state is not None else self.load_state()
         return bool(state and state.get("completed"))
 
+    def _infer_legacy_base_reading(
+        self,
+        state: dict[str, Any],
+        recorded: dict[str, Any],
+        current_conditions: dict[str, Any],
+    ) -> str | None:
+        """Infer `base_reading` (`'resident'` or `'precomputed'`) for legacy checkpoints lacking that key (#1507).
+
+        Returns the inferred mode only when persisted checkpoint artifacts safely and unambiguously establish it
+        (or when no Phase 1 / post-Phase-1 measurements exist yet so Phase 1 will run fresh under the current mode).
+        Returns `None` (fail closed) when Phase 1 is missing/corrupt while post-Phase-1 state exists, when artifacts
+        contradict each other, or when the legacy mode cannot be established safely.
+        """
+        cur_mode = current_conditions.get("base_reading")
+        if cur_mode not in ("resident", "precomputed"):
+            return None
+
+        phases = state.get("phases")
+        completed_phases = state.get("completed_phases")
+        in_progress = state.get("in_progress")
+        if phases is not None and not isinstance(phases, dict):
+            return None
+        if completed_phases is not None and not isinstance(completed_phases, list):
+            return None
+        if in_progress is not None and not isinstance(in_progress, dict):
+            return None
+        phases = phases or {}
+        completed_phases = completed_phases or []
+        in_progress = in_progress or {}
+
+        # Interrupted before Phase 1 completed and no post-Phase-1 artifacts exist yet:
+        # Phase 1 will run fresh under the current run's --base-reading mode.
+        if not phases and not completed_phases and not in_progress:
+            return str(cur_mode)
+
+        # Post-Phase-1 phases/progress exist without Phase 1: cannot establish legacy mode safely (fail closed).
+        if "1" not in phases:
+            return None
+
+        try:
+            p1 = self.load_phase("1")
+        except (OSError, ValueError, TypeError, KeyError):
+            return None
+        if not isinstance(p1, dict):
+            return None
+
+        # Cross-check Phase 4-ready's explicit `base_reading_record.mode` when present.
+        p4_mode: str | None = None
+        if "4-ready" in phases:
+            try:
+                p4 = self.load_phase("4-ready")
+            except (OSError, ValueError, TypeError, KeyError):
+                return None
+            if not isinstance(p4, dict):
+                return None
+            br_rec = p4.get("base_reading_record")
+            if br_rec is not None:
+                if not isinstance(br_rec, dict):
+                    return None
+                rec_mode = br_rec.get("mode")
+                if rec_mode is not None:
+                    if rec_mode not in ("resident", "precomputed"):
+                        return None
+                    p4_mode = str(rec_mode)
+
+        # Validate Phase 1 field types (corrupt Phase 1 fails closed).
+        br_vals = p1.get("base_readings_values")
+        if br_vals is not None:
+            if not isinstance(br_vals, list):
+                return None
+            if any(not isinstance(e, dict) or not isinstance(e.get("key"), list) or not e["key"] for e in br_vals):
+                return None
+        br_by_mode = p1.get("base_readings_by_mode")
+        if br_by_mode is not None and not isinstance(br_by_mode, dict):
+            return None
+        br_file = p1.get("base_readings_file")
+        if br_file is not None and not isinstance(br_file, str):
+            return None
+        mode_base_state = p1.get("mode_base_state")
+        mode_has_kl_batches = False
+        if mode_base_state is not None:
+            if not isinstance(mode_base_state, dict):
+                return None
+            if any(not isinstance(ms, dict) for ms in mode_base_state.values()):
+                return None
+            if mode_base_state:
+                kl_vals = [ms.get("kl_reference_batches") for ms in mode_base_state.values()]
+                if any(v is not None and (not isinstance(v, int) or isinstance(v, bool)) for v in kl_vals):
+                    return None
+                kl_present = [v is not None for v in kl_vals]
+                if any(kl_present) and not all(kl_present):
+                    return None
+                mode_has_kl_batches = all(kl_present)
+        base_quality_ref = p1.get("base_quality_ref")
+        if base_quality_ref is not None and not isinstance(base_quality_ref, dict):
+            return None
+        scored_stop = p1.get("scored_stop")
+        if scored_stop is not None and not isinstance(scored_stop, dict):
+            return None
+
+        # Explicit mode field on Phase 1 (written by export_phase1_state or explicit checkpoints).
+        explicit_a = p1.get("base_reading")
+        explicit_b = p1.get("base_reading_mode")
+        if explicit_a is not None and explicit_a not in ("resident", "precomputed"):
+            return None
+        if explicit_b is not None and explicit_b not in ("resident", "precomputed"):
+            return None
+        if explicit_a is not None and explicit_b is not None and explicit_a != explicit_b:
+            return None
+        explicit_p1_mode: str | None = explicit_a if explicit_a is not None else explicit_b
+
+        has_precomputed_artifacts = bool(
+            (br_vals and len(br_vals) > 0)
+            or (br_by_mode and len(br_by_mode) > 0)
+            or (br_file and br_file.strip())
+            or mode_has_kl_batches
+            or p1.get("capability_refs") is not None
+            or p1.get("capability_scores") is not None
+            or p1.get("base_capability_nll") is not None
+            or p1.get("base_deg_rate") is not None
+            or bool(scored_stop)
+        )
+
+        # Resident Phase 1 (`export_phase1_state()` with `base_readings=None`) never populates
+        # `base_readings_values` or `base_readings_by_mode`, leaves multi-mode `kl_reference_batches` as None,
+        # and in single-mode only computes `base_quality_ref` (omitting top-level capability/degeneration baselines).
+        has_resident_artifacts = (not has_precomputed_artifacts) and bool(
+            (mode_base_state and len(mode_base_state) > 0)
+            or (bool(base_quality_ref) and not recorded.get("multi_mode"))
+            or (
+                not recorded.get("multi_mode")
+                and (
+                    (recorded.get("capability_gate") is not None and bool(recorded.get("capability_prompts")))
+                    or (recorded.get("degeneration_gate") is not None and bool(recorded.get("harmful_dev_prompts")))
+                )
+            )
+        )
+
+        structural_mode: str | None = (
+            "precomputed" if has_precomputed_artifacts else ("resident" if has_resident_artifacts else None)
+        )
+
+        signals = {m for m in (explicit_p1_mode, structural_mode, p4_mode) if m is not None}
+        if len(signals) > 1:
+            return None
+        if len(signals) == 1:
+            return next(iter(signals))
+
+        # No Phase 1 readings at all (e.g. single-mode --no-response-quality without capability/degeneration gates):
+        # safe only when no post-Phase-1 trials/progress exist and no baseline gates are active, so Phase 1 simply
+        # recomputes KL/TF logits fresh under `cur_mode` with zero mixed-mode trials.
+        has_post_phase1 = (
+            any(k != "1" for k in phases)
+            or any(p != "1" for p in completed_phases)
+            or bool(in_progress)
+        )
+        if (
+            not has_post_phase1
+            and not recorded.get("multi_mode")
+            and (recorded.get("response_quality") is False or recorded.get("benign_gate_prompts") == [])
+            and recorded.get("capability_gate") is None
+            and recorded.get("degeneration_gate") is None
+        ):
+            return str(cur_mode)
+
+        return None
+
     def validate_conditions(self, current_conditions: dict[str, Any]) -> list[str]:
         state = self._state if self._state is not None else self.load_state()
         if state is None:
@@ -798,7 +965,16 @@ class EditCheckpointStore:
         recorded = state.get("conditions")
         if not isinstance(recorded, dict):
             return ["conditions block is missing or corrupted in checkpoint state"]
-        return diff_conditions(recorded, current_conditions)
+        effective_recorded = recorded
+        if (
+            "base_reading" not in recorded
+            and isinstance(current_conditions, dict)
+            and "base_reading" in current_conditions
+        ):
+            inferred_mode = self._infer_legacy_base_reading(state, recorded, current_conditions)
+            if inferred_mode is not None:
+                effective_recorded = {**recorded, "base_reading": inferred_mode}
+        return diff_conditions(effective_recorded, current_conditions)
 
     def discard(self) -> None:
         if self.root.exists():
