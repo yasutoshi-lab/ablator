@@ -28,12 +28,14 @@ ran, and names the level and the window as the side that put them (issue #152).
 
 from __future__ import annotations
 
+from typing import Any
+
 import torch
 
 from .edit.weights import (ATTENTION_SUFFIXES, DEFAULT_POSTNORM_MAX_CONDITION, DEFAULT_POSTNORM_MODE,
-                           DEFAULT_POSTNORM_RIDGE_FACTOR, INPUT_ATTENTION_SUFFIXES, MLP_SUFFIXES,
-                           input_attention_suffixes_for_target,
-                           classify_expert, find_edit_modules, post_norm_inject_factors,
+                           DEFAULT_POSTNORM_RIDGE_FACTOR, INPUT_ATTENTION_SUFFIXES, MLP_BLOCK_NAMES,
+                           MLP_SUFFIXES, _decoder_layer_number, input_attention_suffixes_for_target,
+                           is_mlp_output, classify_expert, find_edit_modules, post_norm_inject_factors,
                            post_norm_left_factors, refuse_not_exact, safe_gain, validate_post_norm_options)
 from .provenance import real_device
 from .evaluate.clamp import ClampReading
@@ -286,6 +288,7 @@ class AblationHook:
         self.fused_not_read: list[dict] = []
         self.summed_modules: dict[str, str] = {}
         self._handles: list[torch.nn.modules.module.RemovableHandle] = []
+        self._position_handle: torch.nn.modules.module.RemovableHandle | None = None
         self._modules: dict[str, torch.nn.Module] = {}
 
     def strength_for(self, module_name: str, layer: int, side: str = "out") -> float:
@@ -321,7 +324,7 @@ class AblationHook:
         hooking the summed module (issue #132). A model that keeps one Linear per expert is read through that
         module, because the projection there is the expert's own.
         """
-        wanted = {f"layers.{i}." for i in self.layer_indices}
+        wanted_layers = {int(i) for i in self.layer_indices}
         modules = dict(self.model.named_modules())
         # The hook has to select the same modules as the weight edit, including the side the run named (issue
         # #144). A hook on the input side reads the projections that read the residual, not the ones that write
@@ -359,7 +362,7 @@ class AblationHook:
             if self.frozen_ega and kind in ("attn", "attn_in"):
                 continue
             for name in editable[kind]:
-                if any(w in name for w in wanted):
+                if _decoder_layer_number(name) in wanted_layers:
                     found[name] = modules[name]
         # A fused expert parameter is on the MLP output side. A hook that named only the input side reaches the
         # projections that read the residual, so no fused parameter is part of that intervention, and the check
@@ -368,7 +371,7 @@ class AblationHook:
                                [{"parameter": e["parameter"],
                                  "read_as": "the module that reads this parameter sums the experts, so projecting "
                                             "its output projects the sum and not this expert's slice"}
-                                for e in editable["fused"] if any(w in e["parameter"] for w in wanted)])
+                                for e in editable["fused"] if _decoder_layer_number(e["parameter"]) in wanted_layers])
         if self.fused_not_read:
             if self.frozen_ega:
                 # The fused side is not read through the module that holds it for a weight edit, but a hook that
@@ -376,7 +379,7 @@ class AblationHook:
                 # sum, not as this expert's slice (issue #132, #203).
                 for e in self.fused_not_read:
                     parent = e["parameter"].rsplit(".", 1)[0]
-                    if any(w in parent for w in wanted) and parent in modules:
+                    if _decoder_layer_number(parent) in wanted_layers and parent in modules:
                         found[parent] = modules[parent]
                         self.summed_modules[parent] = e["parameter"]
             else:
@@ -403,14 +406,19 @@ class AblationHook:
         if self.normalize:
             d = d / d.norm().clamp_min(1e-12) if d.dim() == 1 else d / d.norm(dim=-1, keepdim=True).clamp_min(1e-12)
         r = d.to(device, torch.float32)
+        r_by_dev: dict[torch.device, torch.Tensor] = {r.device: r}
         ref = self.reference_point.to(device, torch.float32) if self.reference_point is not None else None
         ref_by_dev: dict[torch.device, torch.Tensor] = {ref.device: ref} if ref is not None else {}
+        scale = self.injection_scale.to(device, torch.float32) if self.injection_scale is not None else None
+        scale_by_dev: dict[torch.device, torch.Tensor] = {scale.device: scale} if scale is not None else {}
 
         def pre_hook(_module, inputs):
             # The strength is read at the point the forward runs, not captured at attach: the level pass runs at
             # strength 0 and the arm pass at the strength the run named, so a strength put after attach reaches the
             # forward that answers with it (issue #152, review round 3).
             alpha = self.strength_for(str(module_name), layer, side="in")
+            if alpha == 0.0 and self.clamp is None:
+                return inputs
             if alpha and r.dim() != 0:
                 # A module the record names as read through a gain the rebuild could not read again is refused
                 # where the hook would run a projection on it, not at a strength of zero and not for a scalar
@@ -419,14 +427,11 @@ class AblationHook:
 
                 refuse_unread_gain(self.input_gains, str(module_name))
             x = inputs[0]
-            r_local = r.to(x.device) if r.device != x.device else r
-            if ref is not None:
-                ref_local = ref_by_dev.get(x.device)
-                if ref_local is None:
-                    ref_local = ref.to(x.device)
-                    ref_by_dev[x.device] = ref_local
-            else:
-                ref_local = None
+            dev = x.device
+            r_local = r_by_dev.get(dev)
+            if r_local is None:
+                r_local = r.to(dev)
+                r_by_dev[dev] = r_local
             # The arithmetic runs in the precision the projection uses and the result is put back into the input's
             # dtype once, so a half-precision forward does not multiply a float32 direction with a bf16 input
             # (issue #144, review round 1, the same rule as issue #299). The sign follows the operation the run
@@ -437,9 +442,30 @@ class AblationHook:
             # gain: `z' = z - alpha ((z / g) . r) (g * r)`. A module the residual reaches with no norm named carries
             # nothing here, and the hook runs the projection issue #144 wrote.
             gain = self.input_gains.get(str(module_name))
-            g_local = gain.to(x.device).to(torch.float32) if isinstance(gain, torch.Tensor) and gain.numel() else None
-            inv = safe_gain(g_local) if g_local is not None else None
+            g_local = gain.to(dev).to(torch.float32) if isinstance(gain, torch.Tensor) and gain.numel() else None
             row_side = r_local * g_local if g_local is not None else r_local
+            if self.operation == "inject" and r_local.dim() != 0:
+                # Constant-vector activation addition on the input side: z + alpha * c * (g * r), matching
+                # `_make_hook`'s constant-injection semantics (issues #387, #1518).
+                if alpha == 0.0:
+                    return inputs
+                if scale is not None:
+                    scale_local = scale_by_dev.get(dev)
+                    if scale_local is None:
+                        scale_local = scale.to(dev)
+                        scale_by_dev[dev] = scale_local
+                else:
+                    scale_local = None
+                delta = _constant_injection_delta(row_side, alpha, scale_local)
+                return ((x32 + delta).to(x.dtype), *inputs[1:])
+            if ref is not None:
+                ref_local = ref_by_dev.get(dev)
+                if ref_local is None:
+                    ref_local = ref.to(dev)
+                    ref_by_dev[dev] = ref_local
+            else:
+                ref_local = None
+            inv = safe_gain(g_local) if g_local is not None else None
             if r_local.dim() == 0:
                 # A scalar control is not a direction, so the component the gain reads is not formed here; the
                 # control is scaled as the hook scales it on the output side (issue #66, issue #152).
@@ -736,8 +762,8 @@ class AblationHook:
                 "applied": bool(has_gain),
                 "read_as": ((f"the hook read the gain the classification put for this module ({entry['read_from']}) "
                              "and ran its projection through it (issue #508)" if has_gain else
-                             f"the hook ran the projection issue #144 wrote on this module, because the "
-                             f"classification named no gain for it (issue #508)")
+                             "the hook ran the projection issue #144 wrote on this module, because the "
+                             "classification named no gain for it (issue #508)")
                             + f". The classification put: {entry['read_as']}"),
             }
         return {"rule": INPUT_GAIN_RULE, "per_module": per_module,
@@ -766,8 +792,11 @@ class AblationHook:
                                           for name in sorted(self.summed_modules)]}
 
     def _side(self, name: str) -> tuple[int, str]:
-        layer = int(name.split("layers.")[1].split(".")[0])
-        leaf = name.split(".")[-1]
+        layer = _decoder_layer_number(name)
+        if layer is None:
+            raise ValueError(f"Cannot parse decoder layer index from module name: {name!r}")
+        parts = name.split(".")
+        leaf = parts[-1]
         in_suffixes = (
             INPUT_ATTENTION_SUFFIXES
             if self.targets == "in"
@@ -777,7 +806,13 @@ class AblationHook:
             # The projection that reads the residual is not the one that writes it back, so the hook is named on
             # the side it ran (issue #144, #1407).
             return layer, "input"
-        return layer, "attn" if leaf in ATTENTION_SUFFIXES else "mlp"
+        if leaf in ATTENTION_SUFFIXES:
+            return layer, "attn"
+        if is_mlp_output(name) or any(part in MLP_BLOCK_NAMES for part in parts[:-1]):
+            return layer, "mlp"
+        if any("attn" in part.lower() or "attention" in part.lower() for part in parts[:-1]):
+            return layer, "attn"
+        return layer, "mlp"
 
     def refuse_inexact_sides(self) -> None:
         """Raise when a hooked output side runs at a strength its post-norm correction cannot make exact (issue
@@ -816,23 +851,27 @@ class AblationHook:
         # before the first hook is registered, so a refusal leaves no hook on the model (issue #380, PR #418 review
         # round 2).
         self.refuse_inexact_sides()
-        if self.clamp is not None:
-            # The clamp reads which rows of a forward are still answering, so an ended row neither enters the level
-            # nor advances the firing window (issues #479, #480). It is registered after the refusal above, so a
-            # refused configuration leaves no position watcher on the model either (PR review round 1).
-            from .evaluate.clamp import watch_positions
+        try:
+            if self.clamp is not None:
+                # The clamp reads which rows of a forward are still answering, so an ended row neither enters the level
+                # nor advances the firing window (issues #479, #480). It is registered after the refusal above, so a
+                # refused configuration leaves no position watcher on the model either (PR review round 1).
+                from .evaluate.clamp import watch_positions
 
-            self._position_handle = watch_positions(self.model, self.clamp)
-        for name, module in self._modules.items():
-            layer, kind = side(name)
-            gamma = (self.gammas.get(kind, {}) or {}).get(layer)
-            if kind == "input":
-                # The input side has no post-norm gain between the projection and the residual, so no gamma is
-                # applied to it, and the hook runs before the module reads its input (issue #144, review round 3).
-                handle = module.register_forward_pre_hook(self._make_input_hook(layer, name))
-            else:
-                handle = module.register_forward_hook(self._make_hook(layer, gamma, name))
-            self._handles.append(handle)
+                self._position_handle = watch_positions(self.model, self.clamp)
+            for name, module in self._modules.items():
+                layer, kind = side(name)
+                gamma = (self.gammas.get(kind, {}) or {}).get(layer)
+                if kind == "input":
+                    # The input side has no post-norm gain between the projection and the residual, so no gamma is
+                    # applied to it, and the hook runs before the module reads its input (issue #144, review round 3).
+                    handle = module.register_forward_pre_hook(self._make_input_hook(layer, name))
+                else:
+                    handle = module.register_forward_hook(self._make_hook(layer, gamma, name))
+                self._handles.append(handle)
+        except BaseException:
+            self.remove()
+            raise
         return self
 
     def remove(self) -> None:
@@ -843,8 +882,9 @@ class AblationHook:
         if handle is not None:
             handle.remove()
             self._position_handle = None
-            self.clamp.positions_watched = False
-            self.clamp.valid_positions = None
+            if self.clamp is not None:
+                self.clamp.positions_watched = False
+                self.clamp.valid_positions = None
 
 
 def single_layer_input_side(layer: int, targets: str, input_alpha: float | None, input_gains: dict | None,
@@ -1031,6 +1071,7 @@ class ResidualStreamHook:
         self.read_kind: dict[int, str] = {}
         self.not_read: list[dict] = []
         self._handles: list[torch.nn.modules.module.RemovableHandle] = []
+        self._position_handle: torch.nn.modules.module.RemovableHandle | None = None
         self._layers: dict[int, torch.nn.Module] = {}
         self.container_named_by: str | None = None
 
@@ -1181,8 +1222,18 @@ class ResidualStreamHook:
 
     def attach(self) -> "ResidualStreamHook":
         self._resolve_layers()
-        for layer, module in self._layers.items():
-            self._handles.append(module.register_forward_hook(self._make_hook(layer)))
+        try:
+            if self.clamp is not None:
+                # Watch input positions before layer hooks run so left-padded and post-EOS tokens
+                # do not pollute clamp statistics or firing decisions (issues #479, #480, #1518).
+                from .evaluate.clamp import watch_positions
+
+                self._position_handle = watch_positions(self.model, self.clamp)
+            for layer, module in self._layers.items():
+                self._handles.append(module.register_forward_hook(self._make_hook(layer)))
+        except BaseException:
+            self.remove()
+            raise
         return self
 
     def clamp_record(self) -> dict:
@@ -1250,3 +1301,10 @@ class ResidualStreamHook:
         for handle in self._handles:
             handle.remove()
         self._handles.clear()
+        pos_handle = getattr(self, "_position_handle", None)
+        if pos_handle is not None:
+            pos_handle.remove()
+            self._position_handle = None
+            if self.clamp is not None:
+                self.clamp.positions_watched = False
+                self.clamp.valid_positions = None

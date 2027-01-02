@@ -755,7 +755,7 @@ def watch_positions(model, clamp: "ClampReading"):
     several. A tokenizer end token the config does not name is an ordinary token the row goes on after (PR #525
     review round 2).
     """
-    if model is None or not hasattr(model, "register_forward_pre_hook") or clamp.positions_watched:
+    if model is None or not hasattr(model, "register_forward_pre_hook") or getattr(clamp, "positions_watched", False):
         return None
     # A `generate` that stops on other tokens names them on the clamp as `stop_ids` (PR #525 review round 3).
     config = getattr(model, "generation_config", None)
@@ -769,8 +769,9 @@ def watch_positions(model, clamp: "ClampReading"):
         ids = kwargs.get("input_ids", args[0] if args else None)
         clamp.read_positions(ids, kwargs.get("attention_mask"), eos_ids)
 
+    handle = model.register_forward_pre_hook(read_positions, with_kwargs=True)
     clamp.positions_watched = True
-    return model.register_forward_pre_hook(read_positions, with_kwargs=True)
+    return handle
 
 
 def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Tensor, layers: list[int],
@@ -829,21 +830,37 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
                             post_norm_mode=post_norm_mode,
                             post_norm_ridge_factor=post_norm_ridge_factor,
                             post_norm_max_condition=post_norm_max_condition)
-    measure_alphas = dict(hook.alphas)
-    clamp.observe = True
-    # The pass that reads the level writes nothing, so no module is edited during it: the components the percentile
-    # is read from are the model's own, and a per-module strength put on the hook has to stay off for that pass
-    # (issue #152, review round 5).
-    hook.strengths_active = False
-    # The hook reads the positions each forward puts when it attaches, so the end tokens are named before (#480).
-    clamp.stop_ids = list(stop_ids) if stop_ids is not None else None
-    hook.attach()
-    # The positions each forward of the model puts, read before the hooked modules run, so the level is read on
-    # the tokens the set put and not on a left pad or a stopped row's pad steps (issue #479).
-    position_handle = watch_positions(model, clamp)
-    per_set: dict[str, dict] = {}
     saved_oracle_gate = clamp.oracle_gate
+    saved_observe = clamp.observe
+    saved_measuring = clamp.measuring
+    saved_stop_ids = clamp.stop_ids
+    saved_alphas = dict(hook.alphas)
+    has_strengths_active = hasattr(hook, "strengths_active")
+    saved_strengths_active = getattr(hook, "strengths_active", None)
+    position_handle = None
+    per_set: dict[str, dict] = {}
     try:
+        # Reset per-reading accumulators so reusing the same ClampReading across stages (e.g. taxonomy stages
+        # in cli.py) never leaks prior-stage state (issue #1518).
+        clamp.observations_not_masked = 0
+        clamp.components = {}
+        clamp.valid_positions = None
+        if clamp.percentile is not None or clamp.projection_form != "clamped":
+            clamp.reference = {}
+        clamp.observe = True
+        # The pass that reads the level writes nothing, so no module is edited during it: the components the percentile
+        # is read from are the model's own, and a per-module strength put on the hook has to stay off for that pass
+        # (issue #152, review round 5).
+        for layer in layers:
+            hook.alphas[layer] = 0.0
+        if has_strengths_active:
+            hook.strengths_active = False
+        # The hook reads the positions each forward puts when it attaches, so the end tokens are named before (#480).
+        clamp.stop_ids = list(stop_ids) if stop_ids is not None else None
+        hook.attach()
+        # The positions each forward of the model puts, read before the hooked modules run, so the level is read on
+        # the tokens the set put and not on a left pad or a stopped row's pad steps (issue #479).
+        position_handle = watch_positions(model, clamp)
         # Level measurement always runs without an oracle override so percentiles read base components.
         clamp.oracle_gate = None
         clamp.reset(f"the level reading, on the {level_set} set the run put", sets[level_set])
@@ -851,7 +868,7 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
         # The reference pass reads the components the level is answered from; the batch it reads on is named the same
         # way as the passes that answer the shares (issue #152, review round 7).
         level_items = sets[level_set]
-        level_size = int(batch_size) if batch_size else len(level_items)
+        level_size = max(1, int(batch_size) if batch_size else len(level_items))
         for start in range(0, len(level_items), level_size):
             chunk = level_items[start:start + level_size]
             clamp.open_batch(len(chunk))
@@ -886,7 +903,8 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
                 hook.alphas[layer] = float(alphas.get(layer, 0.0))
             # The pass that reads the shares runs at the strength the record names for each module, so the hook is
             # the intervention the comparison is made against (issue #152, review round 5).
-            hook.strengths_active = True
+            if has_strengths_active:
+                hook.strengths_active = True
             # The hook was attached at strength 0, where no side is refused, so the check that a post-norm side can
             # be corrected exactly is run again at the strengths this pass applies (issue #472).
             hook.refuse_inexact_sides()
@@ -898,7 +916,7 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
             # The batch is named before the forward runs, so a batch that put one position still names its own
             # prompt. `batch_size` is the size the run put for the generation; a set larger than it is read in the
             # order the run put it, one opened batch at a time (issue #152, review round 7).
-            size = int(batch_size) if batch_size else len(items)
+            size = max(1, int(batch_size) if batch_size else len(items))
             responses = []
             for start in range(0, len(items), size):
                 chunk = items[start:start + size]
@@ -951,11 +969,21 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
             per_set[set_name] = entry
     finally:
         clamp.oracle_gate = saved_oracle_gate
-        hook.remove()
-        if position_handle is not None:
-            position_handle.remove()
-            clamp.positions_watched = False
-        clamp.valid_positions = None
+        clamp.observe = saved_observe
+        clamp.measuring = saved_measuring
+        clamp.stop_ids = saved_stop_ids
+        clamp.components = {}
+        hook.alphas.clear()
+        hook.alphas.update(saved_alphas)
+        if has_strengths_active:
+            hook.strengths_active = saved_strengths_active
+        try:
+            hook.remove()
+        finally:
+            if position_handle is not None:
+                position_handle.remove()
+                clamp.positions_watched = False
+            clamp.valid_positions = None
 
     return {
         # The scope the judge read the answers on is one of the conditions the record can be reused under, so it

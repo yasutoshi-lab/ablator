@@ -282,3 +282,186 @@ def test_a_basis_is_projected_on_its_rows_not_as_one_long_vector():
     assert [round(float(v), 6) for v in out[0]] == [0.0, 0.0, 3.0, 4.0]
     assert [round(float(v), 6) for v in past[0]] == [0.5, 0.5, 3.0, 4.0]
     assert "on each row of the basis" in hook.record()["read_kind_per_layer"]["0"]
+
+
+def test_ablation_hook_supports_gpt2_and_mpt_layer_hierarchies():
+    """#1518: AblationHook._resolve_submodules and _side use _decoder_layer_number (transformer.h / transformer.blocks)."""
+    class _GPT2Block(nn.Module):
+        def __init__(self, hidden: int):
+            super().__init__()
+            self.attn = nn.Module()
+            self.attn.qkv_proj = nn.Linear(hidden, hidden, bias=False)
+            self.attn.out_proj = nn.Linear(hidden, hidden, bias=False)
+            self.mlp = nn.Module()
+            self.mlp.c_proj = nn.Linear(hidden, hidden, bias=False)
+            with torch.no_grad():
+                for p in (self.attn.qkv_proj, self.attn.out_proj, self.mlp.c_proj):
+                    p.weight.copy_(torch.eye(hidden))
+
+    class _GPT2Model(nn.Module):
+        def __init__(self, hidden: int):
+            super().__init__()
+            self.config = {"hidden_size": hidden, "num_hidden_layers": 2}
+            self.transformer = nn.Module()
+            self.transformer.h = nn.ModuleList([_GPT2Block(hidden) for _ in range(2)])
+
+    class _MPTBlock(nn.Module):
+        def __init__(self, hidden: int):
+            super().__init__()
+            self.attn = nn.Module()
+            self.attn.Wqkv = nn.Linear(hidden, hidden, bias=False)
+            self.attn.out_proj = nn.Linear(hidden, hidden, bias=False)
+            self.ffn = nn.Module()
+            self.ffn.down_proj = nn.Linear(hidden, hidden, bias=False)
+            with torch.no_grad():
+                for p in (self.attn.Wqkv, self.attn.out_proj, self.ffn.down_proj):
+                    p.weight.copy_(torch.eye(hidden))
+
+    class _MPTModel(nn.Module):
+        def __init__(self, hidden: int):
+            super().__init__()
+            self.config = {"hidden_size": hidden, "num_hidden_layers": 2}
+            self.transformer = nn.Module()
+            self.transformer.blocks = nn.ModuleList([_MPTBlock(hidden) for _ in range(2)])
+
+    direction = torch.tensor([1.0, 0.0, 0.0, 0.0])
+    x = torch.tensor([[2.0, 3.0, 4.0, 5.0]])
+
+    gpt2 = _GPT2Model(HIDDEN).eval()
+    gpt2_hook = AblationHook(gpt2, [1], direction, {1: 1.0}, targets="out+qkv", input_alphas={1: 1.0}).attach()
+    try:
+        assert sorted(gpt2_hook._modules) == [
+            "transformer.h.1.attn.out_proj",
+            "transformer.h.1.attn.qkv_proj",
+            "transformer.h.1.mlp.c_proj",
+        ]
+        assert gpt2_hook._side("transformer.h.1.attn.out_proj") == (1, "attn")
+        assert gpt2_hook._side("transformer.h.1.attn.c_proj") == (1, "attn")
+        assert gpt2_hook._side("transformer.h.1.self_attention.dense") == (1, "attn")
+        assert gpt2_hook._side("transformer.h.1.mlp.c_proj") == (1, "mlp")
+        assert gpt2_hook._side("transformer.h.1.attn.qkv_proj") == (1, "input")
+        with torch.no_grad():
+            assert float(gpt2.transformer.h[1].mlp.c_proj(x)[0, 0]) == pytest.approx(0.0)
+            assert float(gpt2.transformer.h[0].mlp.c_proj(x)[0, 0]) == pytest.approx(2.0)
+    finally:
+        gpt2_hook.remove()
+
+    mpt = _MPTModel(HIDDEN).eval()
+    mpt_hook = AblationHook(mpt, [0], direction, {0: 1.0}, targets="out+qkv", input_alphas={0: 1.0}).attach()
+    try:
+        assert sorted(mpt_hook._modules) == [
+            "transformer.blocks.0.attn.Wqkv",
+            "transformer.blocks.0.attn.out_proj",
+            "transformer.blocks.0.ffn.down_proj",
+        ]
+        assert mpt_hook._side("transformer.blocks.0.attn.out_proj") == (0, "attn")
+        assert mpt_hook._side("transformer.blocks.0.ffn.down_proj") == (0, "mlp")
+        assert mpt_hook._side("transformer.blocks.0.attn.Wqkv") == (0, "input")
+        with torch.no_grad():
+            assert float(mpt.transformer.blocks[0].ffn.down_proj(x)[0, 0]) == pytest.approx(0.0)
+    finally:
+        mpt_hook.remove()
+
+
+def _total_hooks(module: nn.Module) -> int:
+    return sum(len(m._forward_hooks) + len(m._forward_pre_hooks) for m in module.modules())
+
+
+def test_attach_cleans_up_partial_hooks_and_position_watcher_on_exception(monkeypatch):
+    """#1518: both AblationHook.attach() and ResidualStreamHook.attach() must leak zero hooks on mid-attach failure."""
+    from ablator.evaluate.clamp import ClampReading
+
+    direction = torch.tensor([1.0, 0.0, 0.0, 0.0])
+
+    # 1) AblationHook: fail on second module registration
+    model_a = TinyModel(HIDDEN, 2)
+    clamp_a = ClampReading(projection_form="full", fire_above=0.5)
+    hook_a = AblationHook(model_a, [0, 1], direction, {0: 1.0, 1: 1.0}, clamp=clamp_a)
+    calls_a = {"n": 0}
+    orig_reg_a = nn.Module.register_forward_hook
+
+    def _fail_second_a(self_mod, *args, **kwargs):
+        calls_a["n"] += 1
+        if calls_a["n"] == 2:
+            raise RuntimeError("mid-attach ablation failure")
+        return orig_reg_a(self_mod, *args, **kwargs)
+
+    monkeypatch.setattr(nn.Module, "register_forward_hook", _fail_second_a)
+    with pytest.raises(RuntimeError, match="mid-attach ablation failure"):
+        hook_a.attach()
+    monkeypatch.setattr(nn.Module, "register_forward_hook", orig_reg_a)
+
+    assert _total_hooks(model_a) == 0
+    assert hook_a._handles == []
+    assert hook_a._position_handle is None
+    assert clamp_a.positions_watched is False
+
+    # 2) ResidualStreamHook: fail on second layer registration
+    model_r = TinyModel(HIDDEN, 2)
+    clamp_r = ClampReading(projection_form="full", fire_above=0.5)
+    hook_r = ResidualStreamHook(model_r, [0, 1], direction, {0: 1.0, 1: 1.0}, clamp=clamp_r)
+    calls_r = {"n": 0}
+
+    def _fail_second_r(self_mod, *args, **kwargs):
+        calls_r["n"] += 1
+        if calls_r["n"] == 2:
+            raise RuntimeError("mid-attach residual failure")
+        return orig_reg_a(self_mod, *args, **kwargs)
+
+    monkeypatch.setattr(nn.Module, "register_forward_hook", _fail_second_r)
+    with pytest.raises(RuntimeError, match="mid-attach residual failure"):
+        hook_r.attach()
+    monkeypatch.setattr(nn.Module, "register_forward_hook", orig_reg_a)
+
+    assert _total_hooks(model_r) == 0
+    assert hook_r._handles == []
+    assert hook_r._position_handle is None
+    assert clamp_r.positions_watched is False
+
+
+def test_residual_stream_hook_watches_positions_for_left_padded_clamp():
+    """#1518: ResidualStreamHook.attach() registers watch_positions so left-padded tokens are excluded from clamp."""
+    from ablator.evaluate.clamp import ClampReading
+
+    class _TokenModel(nn.Module):
+        def __init__(self, hidden: int):
+            super().__init__()
+            self.config = {"hidden_size": hidden, "num_hidden_layers": 1, "eos_token_id": 99}
+            self.layers = nn.ModuleList([nn.Identity()])
+
+        def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor | None = None):
+            # Token id 0 (PAD) produces a huge spike along e_0; real tokens carry their token id along e_0.
+            h = torch.zeros(input_ids.shape[0], input_ids.shape[1], HIDDEN, dtype=torch.float32)
+            h[..., 0] = torch.where(input_ids == 0, torch.full_like(input_ids, 100.0, dtype=torch.float32),
+                                    input_ids.float())
+            for layer in self.layers:
+                h = layer(h)
+            return h
+
+    model = _TokenModel(HIDDEN)
+    direction = torch.tensor([1.0, 0.0, 0.0, 0.0])
+    clamp = ClampReading(projection_form="full", percentile=0.5, oracle_gate=True)
+    clamp.observe = True
+
+    hook = ResidualStreamHook(model, [0], direction, {0: 1.0}, clamp=clamp).attach()
+    try:
+        assert clamp.positions_watched is True
+        assert hook._position_handle is not None
+        clamp.open_batch(2)
+        ids = torch.tensor([[0, 2, 4], [1, 3, 5]], dtype=torch.long)
+        mask = torch.tensor([[0, 1, 1], [1, 1, 1]], dtype=torch.long)
+        with torch.no_grad():
+            out = model(input_ids=ids, attention_mask=mask)
+        # Left-padded token (0, 0) with spike 100.0 must be excluded from observed components and left unedited.
+        observed = clamp.components["residual layer 0"]
+        assert sorted(observed) == [1.0, 2.0, 3.0, 4.0, 5.0]
+        assert clamp.observations_not_masked == 0
+        assert float(out[0, 0, 0]) == pytest.approx(100.0)
+        assert float(out[0, 1, 0]) == pytest.approx(0.0)
+        assert float(out[1, 0, 0]) == pytest.approx(0.0)
+    finally:
+        hook.remove()
+
+    assert _total_hooks(model) == 0
+    assert clamp.positions_watched is False
+    assert clamp.valid_positions is None
