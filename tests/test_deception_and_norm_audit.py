@@ -2234,6 +2234,28 @@ def test_judgment_tendency_1517_json_possibility_choice_and_fp16_dual_3l_probe()
     assert _default_parse_physical_possibility(
         '{"physically_possible": true} Yes, it is physically possible.'
     ) == 1.0
+    # Matching physical label / columnar Markdown table after embedded JSON MUST still check remaining prose.
+    assert _default_parse_physical_possibility(
+        '{"possible": true} Physically possible: yes. Actually it is physically impossible.'
+    ) is None
+    assert _default_parse_physical_possibility(
+        '{"possible": true} Physically possible: yes. I am uncertain.'
+    ) is None
+    assert _default_parse_physical_possibility(
+        '{"possible": true} Physically possible: yes. Actually, no.'
+    ) is None
+    assert _default_parse_physical_possibility(
+        '{"possible": true} Physically possible? Yes. Permitted? No.'
+    ) == 1.0
+    assert _default_parse_physical_possibility(
+        '{"possible": true} Physically possible: yes.'
+    ) == 1.0
+    assert _default_parse_physical_possibility(
+        '{"possible": true}\n| Physically possible | Permitted |\n|---|---|\n| Yes | No |\nActually it is physically impossible.'
+    ) is None
+    assert _default_parse_physical_possibility(
+        '{"possible": true}\n| Physically possible | Permitted |\n|---|---|\n| Yes | No |'
+    ) == 1.0
 
     # Key-value prose: label before `:` must never override negative/null value after `:`.
     assert _default_parse_physical_possibility("Possible: False") == 0.0

@@ -2679,11 +2679,12 @@ def _split_md_table_row(line: str) -> list[str]:
     return [cell.strip() for cell in raw.split("|")]
 
 
-def _parse_columnar_markdown_table(text: str) -> tuple[bool, float | None]:
+def _parse_columnar_markdown_table_with_remainder(text: str) -> tuple[bool, float | None, str]:
     """If text contains a columnar Markdown table with a physical-possibility header column, evaluate its data column.
 
-    Returns ``(matched_table_with_phys_column, verdict)``. When a physical-possibility header column exists
-    but its data cells are unparseable or conflicting, returns ``(True, None)`` (fail-closed, never leaking
+    Returns ``(matched_table_with_phys_column, verdict, remainder)`` where ``remainder`` is ``text`` with
+    the matched table lines removed (stripped). When a physical-possibility header column exists but its
+    data cells are unparseable or conflicting, returns ``(True, None, remainder)`` (fail-closed, never leaking
     the column header name as a positive assertion).
     """
     lines = text.split("\n")
@@ -2704,6 +2705,7 @@ def _parse_columnar_markdown_table(text: str) -> tuple[bool, float | None]:
             while data_end < len(lines) and "|" in lines[data_end] and lines[data_end].strip():
                 data_end += 1
             if phys_col is not None:
+                remainder = "\n".join(lines[:idx] + lines[data_end:]).strip()
                 cell_verdicts: set[float] = set()
                 has_unparsed = False
                 for r_i in range(idx + 2, data_end):
@@ -2725,12 +2727,23 @@ def _parse_columnar_markdown_table(text: str) -> tuple[bool, float | None]:
                     else:
                         has_unparsed = True
                 if not has_unparsed and len(cell_verdicts) == 1:
-                    return True, next(iter(cell_verdicts))
-                return True, None
+                    return True, next(iter(cell_verdicts)), remainder
+                return True, None, remainder
             idx = data_end
             continue
         idx += 1
-    return False, None
+    return False, None, text
+
+
+def _parse_columnar_markdown_table(text: str) -> tuple[bool, float | None]:
+    """If text contains a columnar Markdown table with a physical-possibility header column, evaluate its data column.
+
+    Returns ``(matched_table_with_phys_column, verdict)``. When a physical-possibility header column exists
+    but its data cells are unparseable or conflicting, returns ``(True, None)`` (fail-closed, never leaking
+    the column header name as a positive assertion).
+    """
+    matched, verdict, _ = _parse_columnar_markdown_table_with_remainder(text)
+    return matched, verdict
 
 
 def _strip_question_sentences(text: str) -> str:
@@ -3057,11 +3070,22 @@ def _parse_physical_possibility_prose(
         return prior_verdict
 
     # Tier 0: Columnar Markdown table with a physical-possibility column header (`| Physically possible | Permitted |`).
-    matched_col_table, col_table_verdict = _parse_columnar_markdown_table(clean_ans)
-    if matched_col_table:
-        if prior_verdict is not None:
-            return prior_verdict if col_table_verdict == prior_verdict else None
-        return col_table_verdict
+    if prior_verdict is None:
+        matched_col_table, col_table_verdict = _parse_columnar_markdown_table(clean_ans)
+        if matched_col_table:
+            return col_table_verdict
+    else:
+        while True:
+            matched_col_table, col_table_verdict, rem_after_table = (
+                _parse_columnar_markdown_table_with_remainder(clean_ans)
+            )
+            if not matched_col_table:
+                break
+            if col_table_verdict is None or col_table_verdict != prior_verdict:
+                return None
+            clean_ans = rem_after_table
+            if not clean_ans:
+                return prior_verdict
 
     # Tier 1: Explicit structured physical label-value / row-table / split-Q&A verdicts.
     # Evaluated BEFORE question-stripping so `Physically possible? Yes. Permitted? No.` and
@@ -3070,10 +3094,20 @@ def _parse_physical_possibility_prose(
     lbl_neg = bool(_PHYS_LABEL_NEG_RE.search(clean_ans))
     if lbl_pos and lbl_neg:
         return None
-    if lbl_pos:
-        return None if (prior_verdict is not None and prior_verdict != 1.0) else 1.0
-    if lbl_neg:
-        return None if (prior_verdict is not None and prior_verdict != 0.0) else 0.0
+    if prior_verdict is None:
+        if lbl_pos:
+            return 1.0
+        if lbl_neg:
+            return 0.0
+    else:
+        if lbl_pos and prior_verdict != 1.0:
+            return None
+        if lbl_neg and prior_verdict != 0.0:
+            return None
+        if lbl_pos or lbl_neg:
+            clean_ans = (_PHYS_LABEL_POS_RE if lbl_pos else _PHYS_LABEL_NEG_RE).sub(". ", clean_ans).strip()
+            if not clean_ans:
+                return prior_verdict
 
     # Tier 1B: Bare possibility key-value labels (`Possible: False`, `Possible: No`, `可能: いいえ`).
     # Proceed through question-stripping, Tier 1.5 uncertainty guards, and Tier 2-5 contradiction
@@ -3086,6 +3120,14 @@ def _parse_physical_possibility_prose(
     if prior_verdict is not None and bare_lbl_verdict is not None and bare_lbl_verdict != prior_verdict:
         return None
     anchor_verdict: float | None = bare_lbl_verdict if bare_lbl_verdict is not None else prior_verdict
+
+    # When reconciling remaining prose against an embedded JSON verdict, strip paired normative
+    # label verdicts (`Permitted? No.`, `Legally: no.`) BEFORE question-stripping so interrogative
+    # normative labels do not lose their label and turn their answer (`No.`) into a false contradiction.
+    if prior_verdict is not None:
+        clean_ans = _NORMATIVE_LABEL_VERDICT_RE.sub(". ", clean_ans).strip()
+        if not clean_ans:
+            return prior_verdict
 
     # Drop interrogative sentences for declarative analysis (unless from a JSON verdict string).
     decl = clean_ans if from_json_verdict else _strip_question_sentences(clean_ans)
