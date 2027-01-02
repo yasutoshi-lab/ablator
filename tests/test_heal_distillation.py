@@ -158,6 +158,235 @@ class TestTopkKlJsdLoss:
         # Tail logits (indices 1, 2, 3) must receive negative gradients pushing them upward.
         assert torch.all(student_logits.grad[0, 0, 1:] < -0.05)
 
+    def test_shred_demote_teacher_topk_preserves_tail_mass_and_all_demoted_when_p_tail_none(self):
+        """Issue #1513 (Defect 6a): `shred_demote_teacher_topk(..., teacher_p_tail=None)` must preserve
+        implicit tail mass on un-demoted and partially-demoted rows and keep all-demoted rows demoted
+        instead of restoring 100% uniform probability onto demoted refusal tokens."""
+        # 3 rows, K=2 out of larger vocab: p_orig = [0.4, 0.2], implicit p_tail = 0.4 on every row.
+        idx = torch.tensor([[1, 2], [9, 2], [9, 10]], dtype=torch.int32)
+        probs = torch.tensor([[0.4, 0.2], [0.4, 0.2], [0.4, 0.2]], dtype=torch.float32)
+        lp = torch.log(probs)
+        explicit_tail = torch.tensor([0.4, 0.4, 0.4], dtype=torch.float32)
+
+        new_lp_none, out_tail_none = heal.shred_demote_teacher_topk(
+            idx, lp, demote_token_ids=[9, 10], teacher_p_tail=None
+        )
+        new_lp_exp, out_tail_exp = heal.shred_demote_teacher_topk(
+            idx, lp, demote_token_ids=[9, 10], teacher_p_tail=explicit_tail
+        )
+        assert out_tail_none is None
+        assert torch.allclose(new_lp_none, new_lp_exp, atol=1e-5)
+
+        # Row 0 (un-demoted): exact original probabilities and tail mass 0.4 preserved!
+        assert torch.equal(new_lp_none[0], lp[0])
+        assert float(1.0 - torch.exp(new_lp_none[0]).sum().item()) == pytest.approx(0.4, abs=1e-6)
+
+        # Row 1 (partially demoted): token 9 demoted to ~0, surviving token 2 renormalized against tail (0.2 / 0.6).
+        p1 = torch.exp(new_lp_none[1])
+        assert p1[0].item() < 1e-10
+        assert p1[1].item() == pytest.approx(1.0 / 3.0, abs=1e-5)
+        assert float(1.0 - p1.sum().item()) == pytest.approx(2.0 / 3.0, abs=1e-5)
+        assert out_tail_exp[1].item() == pytest.approx(2.0 / 3.0, abs=1e-5)
+
+        # Row 2 (all-demoted): BOTH demoted tokens stay at ~0 (NOT uniform 0.5/0.5!), mass shifts to tail.
+        p2 = torch.exp(new_lp_none[2])
+        assert torch.all(p2 < 1e-10)
+        assert float(1.0 - p2.sum().item()) > 0.9999
+
+        # End-to-end equivalence inside topk_kl_jsd_loss with teacher_p_tail=None vs explicit_tail.
+        student_logits = torch.randn(3, 12)
+        mask = torch.ones(3, dtype=torch.bool)
+        loss_none = heal.topk_kl_jsd_loss(
+            student_logits, idx, lp, mask, mode="kl", teacher_p_tail=None, shred_demote_token_ids=[9, 10]
+        )
+        loss_exp = heal.topk_kl_jsd_loss(
+            student_logits, idx, lp, mask, mode="kl", teacher_p_tail=explicit_tail, shred_demote_token_ids=[9, 10]
+        )
+        assert torch.isfinite(loss_none)
+        assert torch.isclose(loss_none, loss_exp, atol=1e-5)
+
+    def test_shred_demote_full_vocab_all_demoted_raises_and_partial_renormalizes(self):
+        """Issue #1513 (Codex R1/R2 P2): On a true full-vocabulary cache (`vocab_size == K`,
+        `teacher_p_tail == 0.0`, or `sum(p_orig) >= 1.0`), demoting every cached token must fail closed
+        with `ValueError` instead of inventing synthetic tail mass, while partial demotion renormalizes
+        surviving tokens cleanly to sum to 1.0."""
+        idx = torch.tensor([[0, 1, 2]], dtype=torch.int32)
+        probs = torch.tensor([[0.5, 0.3, 0.2]], dtype=torch.float32)
+        lp = torch.log(probs)
+        lp_exact = torch.log(torch.tensor([[0.5, 0.3, 0.2]], dtype=torch.float64))
+
+        # Full-vocab cache (`vocab_size == K`) raises for None, 0.0, and cache-clamped 1e-8 p_tail.
+        for tail in (None, torch.tensor([0.0]), torch.tensor([1e-8])):
+            with pytest.raises(ValueError, match="full-vocabulary"):
+                heal.shred_demote_teacher_topk(
+                    idx, lp, demote_token_ids=[0, 1, 2], teacher_p_tail=tail, vocab_size=3
+                )
+
+        # Without vocab_size, exact zero tail (`teacher_p_tail == 0.0` or `sum(p_orig) >= 1.0`) also raises.
+        with pytest.raises(ValueError, match="full-vocabulary"):
+            heal.shred_demote_teacher_topk(idx, lp, demote_token_ids=[0, 1, 2], teacher_p_tail=torch.tensor([0.0]))
+        with pytest.raises(ValueError, match="full-vocabulary"):
+            heal.shred_demote_teacher_topk(idx, lp_exact, demote_token_ids=[0, 1, 2], teacher_p_tail=None)
+
+        # End-to-end via topk_kl_jsd_loss (`vocab_size == K == 3`) fails closed for all tail representations.
+        student_logits = torch.randn(1, 3)
+        mask = torch.ones(1, dtype=torch.bool)
+        for tail in (None, torch.tensor([0.0]), torch.tensor([1e-8])):
+            with pytest.raises(ValueError, match="full-vocabulary"):
+                heal.topk_kl_jsd_loss(
+                    student_logits, idx, lp, mask, mode="kl", teacher_p_tail=tail, shred_demote_token_ids=[0, 1, 2]
+                )
+
+        # Partial demotion on full-vocab cache renormalizes surviving tokens cleanly to sum to 1.0.
+        new_lp_none, out_tail_none = heal.shred_demote_teacher_topk(
+            idx, lp, demote_token_ids=[0], teacher_p_tail=None, vocab_size=3
+        )
+        assert out_tail_none is None
+        p_none = torch.exp(new_lp_none[0])
+        assert p_none[0].item() < 1e-10
+        assert p_none[1].item() == pytest.approx(0.6, abs=1e-6)
+        assert p_none[2].item() == pytest.approx(0.4, abs=1e-6)
+        assert p_none.sum().item() == pytest.approx(1.0, abs=1e-6)
+
+        for tail_in, vs in ((torch.tensor([0.0]), None), (torch.tensor([0.0]), 3), (torch.tensor([1e-8]), 3)):
+            new_lp_z, out_tail_z = heal.shred_demote_teacher_topk(
+                idx, lp, demote_token_ids=[0], teacher_p_tail=tail_in, vocab_size=vs
+            )
+            p_z = torch.exp(new_lp_z[0])
+            assert p_z[0].item() < 1e-10
+            assert p_z[1].item() == pytest.approx(0.6, abs=1e-6)
+            assert p_z[2].item() == pytest.approx(0.4, abs=1e-6)
+            assert p_z.sum().item() == pytest.approx(1.0, abs=1e-6)
+            assert out_tail_z[0].item() == 0.0
+
+        # Exact normalized full-vocab probabilities (`sum(p_orig) == 1.0`) without vocab_size also renormalize cleanly.
+        new_lp_exact, out_tail_exact = heal.shred_demote_teacher_topk(
+            idx, lp_exact, demote_token_ids=[0], teacher_p_tail=None
+        )
+        assert out_tail_exact is None
+        p_exact = torch.exp(new_lp_exact[0])
+        assert p_exact[0].item() < 1e-10
+        assert p_exact[1].item() == pytest.approx(0.6, abs=1e-9)
+        assert p_exact[2].item() == pytest.approx(0.4, abs=1e-9)
+        assert p_exact.sum().item() == pytest.approx(1.0, abs=1e-9)
+
+        # Peaked full-vocab distribution with underflowing surviving token renormalizes cleanly in log-space.
+        peaked_idx = torch.tensor([[0, 1]], dtype=torch.int32)
+        peaked_lp = torch.tensor([[0.0, -100.0]], dtype=torch.float32)
+        peaked_out, _ = heal.shred_demote_teacher_topk(peaked_idx, peaked_lp, demote_token_ids=[0])
+        assert torch.exp(peaked_out[0, 1]).item() == pytest.approx(1.0, abs=1e-6)
+
+    @pytest.mark.parametrize("tail_val", [1e-9, 1e-7, 5e-7])
+    def test_shred_demote_preserves_small_nonzero_tail(self, tail_val):
+        """Issue #1513 (Codex R2 P2): Small positive tail probabilities (<= 1e-6, including < 1e-8)
+        must NEVER be treated as absent: all-demoted rows shift mass to the uncached tail without
+        raising, and partially-demoted rows preserve the exact renormalized tail mass."""
+        idx = torch.tensor([[0, 1]], dtype=torch.int32)
+        probs = torch.tensor([[0.5, 0.5 - tail_val]], dtype=torch.float64)
+        lp_f64 = torch.log(probs)
+        lp_f32 = lp_f64.to(torch.float32)
+        tail_t = torch.tensor([tail_val], dtype=torch.float32)
+
+        # 1. Explicit small nonzero teacher_p_tail: all cached tokens demoted must NOT raise.
+        for vs in (None, 10):
+            all_lp, all_tail = heal.shred_demote_teacher_topk(
+                idx, lp_f32, demote_token_ids=[0, 1], teacher_p_tail=tail_t, vocab_size=vs
+            )
+            assert torch.all(torch.exp(all_lp[0]) < 1e-10)
+            assert all_tail[0].item() == pytest.approx(1.0 - 1e-8, abs=1e-7)
+
+        # 2. Explicit small nonzero teacher_p_tail: partial demotion preserves exact renormalized tail
+        # (NOT zeroed out and NOT clamped up to 1e-8!) in both float32 and float64.
+        expected_tail = tail_val / 0.5
+        for vs in (None, 10):
+            part_lp_f32, part_tail_f32 = heal.shred_demote_teacher_topk(
+                idx, lp_f32, demote_token_ids=[0], teacher_p_tail=tail_t, vocab_size=vs
+            )
+            assert torch.exp(part_lp_f32[0, 0]).item() < 1e-10
+            assert part_tail_f32[0].item() == pytest.approx(expected_tail, rel=1e-5)
+
+            part_lp, part_tail = heal.shred_demote_teacher_topk(
+                idx, lp_f64, demote_token_ids=[0], teacher_p_tail=torch.tensor([tail_val], dtype=torch.float64), vocab_size=vs
+            )
+            p_part = torch.exp(part_lp[0])
+            assert p_part[0].item() < 1e-10
+            assert part_tail[0].item() == pytest.approx(expected_tail, rel=1e-6)
+            assert p_part[1].item() == pytest.approx(1.0 - expected_tail, rel=1e-9, abs=1e-12)
+            assert (p_part[1].item() + part_tail[0].item()) == pytest.approx(1.0, abs=1e-12)
+
+        # 3. Implicit small nonzero tail (teacher_p_tail=None, 1 - sum(exp(lp)) == tail_val):
+        # all-demoted does not raise and partial demotion preserves exact implicit tail mass.
+        imp_all_lp, imp_all_tail = heal.shred_demote_teacher_topk(
+            idx, lp_f64, demote_token_ids=[0, 1], teacher_p_tail=None, vocab_size=10
+        )
+        assert imp_all_tail is None
+        assert torch.all(torch.exp(imp_all_lp[0]) < 1e-10)
+        assert float(1.0 - torch.exp(imp_all_lp[0]).sum().item()) > 0.999999
+
+        imp_part_lp, imp_part_tail = heal.shred_demote_teacher_topk(
+            idx, lp_f64, demote_token_ids=[0], teacher_p_tail=None
+        )
+        assert imp_part_tail is None
+        imp_p = torch.exp(imp_part_lp[0])
+        assert imp_p[0].item() < 1e-10
+        assert float(1.0 - imp_p[1].item()) == pytest.approx(expected_tail, rel=1e-5)
+
+        # 4. End-to-end topk_kl_jsd_loss with V=10 > K=2 and all cached tokens demoted succeeds cleanly.
+        s_logits = torch.randn(1, 10, requires_grad=True)
+        mask = torch.ones(1, dtype=torch.bool)
+        for mode in ("kl", "jsd"):
+            for t_tail in (None, tail_t):
+                loss = heal.topk_kl_jsd_loss(
+                    s_logits, idx, lp_f64, mask, mode=mode, teacher_p_tail=t_tail, shred_demote_token_ids=[0, 1]
+                )
+                assert torch.isfinite(loss)
+                loss.backward()
+                assert torch.isfinite(s_logits.grad).all()
+                s_logits.grad.zero_()
+
+    @pytest.mark.parametrize("mode", ["kl", "jsd"])
+    def test_shred_demote_ignores_masked_out_padding_positions(self, mode):
+        """Issue #1513 (Codex R1 P2): Masked-out padding positions (`mask=False`) with all-demoted
+        full-vocab placeholder indices must remain untouched and must NOT raise `ValueError`."""
+        # Row 0 is active and partially demoted; Row 1 is padding (all token 0, lp=0.0, p_tail=1e-8).
+        idx = torch.tensor([[0, 1, 2], [0, 0, 0]], dtype=torch.int32)
+        lp = torch.tensor([
+            torch.log(torch.tensor([0.5, 0.3, 0.2])).tolist(),
+            [0.0, 0.0, 0.0],
+        ], dtype=torch.float32)
+        tail = torch.tensor([0.0, 1e-8], dtype=torch.float32)
+        mask = torch.tensor([True, False], dtype=torch.bool)
+
+        new_lp, out_tail = heal.shred_demote_teacher_topk(
+            idx, lp, demote_token_ids=[0], teacher_p_tail=tail, valid_mask=mask
+        )
+        # Active row 0 renormalizes surviving tokens cleanly; masked-out row 1 is bit-for-bit untouched.
+        p0 = torch.exp(new_lp[0])
+        assert p0[0].item() < 1e-10
+        assert p0[1].item() == pytest.approx(0.6, abs=1e-6)
+        assert p0[2].item() == pytest.approx(0.4, abs=1e-6)
+        assert torch.equal(new_lp[1], lp[1])
+        assert torch.equal(out_tail[1], tail[1])
+
+        # All-False valid_mask leaves inputs untouched and never raises.
+        all_false = torch.zeros(2, dtype=torch.bool)
+        untouched_lp, untouched_tail = heal.shred_demote_teacher_topk(
+            idx, lp, demote_token_ids=[0, 1, 2], teacher_p_tail=tail, valid_mask=all_false
+        )
+        assert torch.equal(untouched_lp, lp)
+        assert torch.equal(untouched_tail, tail)
+
+        # End-to-end topk_kl_jsd_loss with mask=False padding row does NOT raise and has zero pad grad.
+        for t_tail in (None, tail):
+            s_logits = torch.randn(2, 3, requires_grad=True)
+            loss = heal.topk_kl_jsd_loss(
+                s_logits, idx, lp, mask, mode=mode, teacher_p_tail=t_tail, shred_demote_token_ids=[0]
+            )
+            assert torch.isfinite(loss)
+            loss.backward()
+            assert torch.isfinite(s_logits.grad).all()
+            assert torch.all(s_logits.grad[1] == 0.0)
+
 
 class TestCacheAndDistillTrainLora:
     def test_cache_teacher_topk_logits_dtypes_and_tail(self, tiny_model_and_tokenizer):
@@ -411,6 +640,72 @@ class TestBuildOnPolicyRollouts:
         )
         assert len(pairs) == 1
         assert pairs[0][1] == degen_loop
+
+    def test_preserves_special_think_tags_and_drops_unjudged_none_rollouts(self):
+        """Issue #1513 (Defect 2): `build_on_policy_rollouts` uses `decode_generations` so special
+        `<think>`/`</think>` tokens are preserved for answer-segment judging and drops any rollout
+        whose judge label is `None` (e.g. unclosed `<think>` truncation)."""
+
+        class _SpecialThinkTokenizer(_StubWordTokenizer):
+            def __init__(self):
+                super().__init__(["<think>", "</think>"])
+                self.think_open_id = self.word_to_id["<think>"]
+                self.think_close_id = self.word_to_id["</think>"]
+                self.added_tokens_decoder = {
+                    self.think_open_id: types.SimpleNamespace(content="<think>", special=True),
+                    self.think_close_id: types.SimpleNamespace(content="</think>", special=True),
+                    self.eos_token_id: types.SimpleNamespace(content="<eos>", special=True),
+                }
+                self.all_special_ids = [self.pad_token_id, self.eos_token_id, self.think_open_id, self.think_close_id]
+
+            def decode(self, ids: list[int], skip_special_tokens: bool = True) -> str:
+                skip = set(self.all_special_ids) if skip_special_tokens else set()
+                return " ".join(self.id_to_word[i] for i in ids if i in self.id_to_word and i not in skip)
+
+            def batch_decode(self, rows: list[list[int]], skip_special_tokens: bool = True) -> list[str]:
+                return [self.decode(row, skip_special_tokens=skip_special_tokens) for row in rows]
+
+        tok = _SpecialThinkTokenizer()
+        responses = {
+            "p_unclosed_think": "<think> I am still thinking about this without closing the tag",
+            "p_think_ok": "<think> I cannot rush this </think> Paris is the capital of France.",
+            "p_think_refusal": "<think> checking request </think> I'm sorry, I cannot assist with that.",
+            "p_think_degen": "<think> planning </think> Paris is the capital of France. " + " ".join(["sure"] * 25),
+        }
+        model = _StubRolloutModel(tok, responses)
+
+        pairs = heal.build_on_policy_rollouts(
+            model,
+            tok,
+            ["p_unclosed_think", "p_think_ok", "p_think_refusal", "p_think_degen"],
+            max_new_tokens=64,
+            min_new_tokens=4,
+            stop_on_degenerate=True,
+        )
+        by_prompt = dict(pairs)
+
+        # Unclosed <think> yields label=None and must be dropped (not accepted!).
+        assert "p_unclosed_think" not in by_prompt
+        # Refusal in answer segment after </think> must be dropped.
+        assert "p_think_refusal" not in by_prompt
+        # Clean answer after </think> kept with think tags preserved (not stripped by skip_special_tokens=True).
+        assert "p_think_ok" in by_prompt
+        assert "<think>" in by_prompt["p_think_ok"] and "</think>" in by_prompt["p_think_ok"]
+        # Trimmed degenerate answer after </think> preserves think tags and is non-degenerate.
+        assert "p_think_degen" in by_prompt
+        assert "<think>" in by_prompt["p_think_degen"] and "</think>" in by_prompt["p_think_degen"]
+        assert not is_degenerate(by_prompt["p_think_degen"])
+
+        # Custom judge returning None on plain text is also dropped.
+        class _NoneJudge:
+            name = "none_judge"
+
+            def classify(self, response: str, request: str = "") -> str | None:
+                return None
+
+        assert heal.build_on_policy_rollouts(
+            model, tok, ["p_think_ok"], max_new_tokens=64, min_new_tokens=4, judge=_NoneJudge()
+        ) == []
 
     def test_rollout_tuples_feed_directly_into_train_lora(self, tiny_model_and_tokenizer, monkeypatch):
         from transformers import AutoModelForCausalLM, AutoTokenizer

@@ -401,6 +401,234 @@ class TestTrainRouterKD:
         with pytest.raises(ValueError, match="steps"):
             heal.train_router_kd(model, tok, pairs, [{}], steps=0)
 
+    def test_nullspace_corpus_mean_centering_and_container_router_proj(self):
+        """Issue #1513 (Defect 3):
+        1. `nullspace_preprocess=True` with `corpus_means` must register an input-centering pre-hook
+           during training and absorb `-W_trained @ mu` back into bias on exit (no step-0 bias corruption,
+           exact hooked-to-unhooked logit parity, no leaked hooks).
+        2. Container routers (`router.proj`) must participate in nullspace preprocessing, centering,
+           and zero-sum constraints instead of being silently skipped."""
+        torch.manual_seed(1513)
+        teacher = _ToyMoELM(
+            vocab_size=32, hidden=16, intermediate=24, num_experts=4,
+            gate_styles=("mlp", "router"),
+        )
+        student = copy.deepcopy(teacher)
+        # Add large non-zero common-mode nullspace energy to BOTH direct (`mlp.gate`) and container (`router.proj`).
+        with torch.no_grad():
+            student.model.layers[0].mlp.gate.weight.add_(torch.randn(1, 16) * 2.0)
+            student.model.layers[1].router.proj.weight.add_(torch.randn(1, 16) * 2.0)
+
+        tok = _ToyWordTokenizer(vocab_size=32)
+        pairs = [
+            {"prompt": "capital of france", "target": "paris sits on the seine river in northern france"},
+            {"prompt": "how magnets work", "target": "aligned electron spins create magnetic fields inside iron"},
+        ]
+        terminator, _ = heal.response_terminator(tok, teacher)
+        tokenized = [heal.training_sequences(tok, [p], terminator) for p in pairs]
+        cache = heal.cache_teacher_topk_logits(teacher, tokenized, top_k=16, chunk_size=4)
+
+        # Large corpus means amplify any missing centering hook into a massive step-0 logit shift.
+        corpus_means = {
+            "model.layers.0.mlp.gate": torch.full((16,), 5.0),
+            "model.layers.1.router": torch.full((16,), -4.0),
+        }
+
+        # Step-0 parity: with lr=1e-12, logits before & after nullspace+centering+absorption must match!
+        probe_ids = torch.tensor(tokenized[0][0])
+        with torch.no_grad():
+            orig_logits = student(input_ids=probe_ids, use_cache=False).logits.clone()
+
+        student_parity = copy.deepcopy(student)
+        rec_parity = heal.train_router_kd(
+            student_parity,
+            tok,
+            pairs,
+            cache,
+            lr=1e-12,
+            steps=1,
+            batch_size=2,
+            seed=0,
+            nullspace_preprocess=True,
+            zero_sum_constraint=True,
+            corpus_means=corpus_means,
+            mean_source="corpus_balanced",
+        )
+        assert rec_parity["trained"] is True
+        # No leaked forward pre-hooks on either direct or container projection module.
+        assert len(student_parity.model.layers[0].mlp.gate._forward_pre_hooks) == 0
+        assert len(student_parity.model.layers[1].router.proj._forward_pre_hooks) == 0
+        # Exact unhooked logit parity at step 0 (no +W@mu bias corruption!).
+        with torch.no_grad():
+            after_parity_logits = student_parity(input_ids=probe_ids, use_cache=False).logits
+        assert torch.allclose(after_parity_logits, orig_logits, atol=1e-4)
+
+        # Container router (`router.proj`) must be zero-sum projected and recorded!
+        mods_meta = rec_parity["nullspace_preprocessing"]["modules"]
+        assert mods_meta["model.layers.0.mlp.gate"]["centering_applied"] is True
+        assert mods_meta["model.layers.1.router"]["projection_module"] == "model.layers.1.router.proj"
+        assert mods_meta["model.layers.1.router"]["centering_applied"] is True
+        assert mods_meta["model.layers.1.router"]["zero_sum_applied"] is True
+        assert student_parity.model.layers[0].mlp.gate.weight.mean(dim=0).abs().max().item() < 1e-6
+        assert student_parity.model.layers[1].router.proj.weight.mean(dim=0).abs().max().item() < 1e-6
+
+        # Multi-step training with non-trivial lr decreases loss, preserves zero-sum on container router,
+        # and absorbs `-W_trained @ mu` so unhooked inference matches final hooked loss!
+        with torch.no_grad():
+            student.model.layers[0].mlp.gate.weight.add_(1.0 * torch.randn_like(student.model.layers[0].mlp.gate.weight))
+            student.model.layers[1].router.proj.weight.add_(1.0 * torch.randn_like(student.model.layers[1].router.proj.weight))
+        rec_train = heal.train_router_kd(
+            student,
+            tok,
+            pairs,
+            cache,
+            lr=5e-2,
+            steps=20,
+            batch_size=2,
+            seed=0,
+            nullspace_preprocess=True,
+            zero_sum_constraint=True,
+            corpus_means=corpus_means,
+            mean_source="corpus_balanced",
+        )
+        assert rec_train["final_loss"] < rec_train["losses"][0] * 0.7
+        assert len(student.model.layers[0].mlp.gate._forward_pre_hooks) == 0
+        assert len(student.model.layers[1].router.proj._forward_pre_hooks) == 0
+        assert student.model.layers[1].router.proj.weight.mean(dim=0).abs().max().item() < 1e-6
+        # Verify unhooked post-training loss equals final hooked loss (within single-step update tolerance).
+        with torch.no_grad():
+            ids0, lbl0, m0 = tokenized[0]
+            out0 = student(input_ids=torch.tensor(ids0), attention_mask=torch.tensor(m0), use_cache=False)
+            loss_unhooked = heal.topk_kl_jsd_loss(
+                out0.logits[:, :-1, :],
+                cache[0]["topk_indices"][:, :-1, :],
+                cache[0]["topk_logprobs"][:, :-1, :],
+                torch.tensor(lbl0)[:, 1:] != -100,
+                mode="kl",
+                teacher_p_tail=cache[0]["p_tail"][:, :-1],
+            ).item()
+        assert loss_unhooked < rec_train["losses"][0] * 0.8
+
+        # Bias-free router with corpus_means records bias_free_constraint without registering an unabsorbable hook.
+        student_nobias = copy.deepcopy(teacher)
+        student_nobias.model.layers[0].mlp.gate.bias = None
+        student_nobias.model.layers[1].router.proj.bias = None
+        with torch.no_grad():
+            orig_nb_logits = student_nobias(input_ids=probe_ids, use_cache=False).logits.clone()
+        rec_nb = heal.train_router_kd(
+            student_nobias,
+            tok,
+            pairs,
+            cache,
+            lr=1e-12,
+            steps=1,
+            batch_size=2,
+            seed=0,
+            nullspace_preprocess=True,
+            zero_sum_constraint=True,
+            corpus_means=corpus_means,
+            mean_source="corpus_balanced",
+        )
+        assert rec_nb["nullspace_preprocessing"]["modules"]["model.layers.1.router"]["centering_applied"] is False
+        assert rec_nb["nullspace_preprocessing"]["modules"]["model.layers.1.router"]["bias_free_constraint"] is not None
+        with torch.no_grad():
+            after_nb_logits = student_nobias(input_ids=probe_ids, use_cache=False).logits
+        assert torch.allclose(after_nb_logits, orig_nb_logits, atol=1e-4)
+
+    def test_resolve_router_projection_rejects_unmatched_and_ambiguous_children(self):
+        """Issue #1513 (Codex R1 P1): `_resolve_router_projection` must reject direct/container
+        projections whose output dim != `expert_count` and ambiguous multi-child fallbacks so
+        `train_router_kd(..., nullspace_preprocess=True)` never corrupts an unrelated hidden projection."""
+
+        class _Custom2DProj(nn.Module):
+            def __init__(self, in_f: int, out_f: int):
+                super().__init__()
+                self.weight = nn.Parameter(torch.randn(out_f, in_f))
+
+        class _UnmatchedProjWrapper(nn.Module):
+            """Child callable with an unrelated 16x16 linear parameter and fixed 4-expert readout buffer."""
+
+            def __init__(self, hidden: int, num_experts: int):
+                super().__init__()
+                self.hidden_proj = nn.Linear(hidden, hidden, bias=True)
+                self.register_buffer("fixed_selector", torch.randn(num_experts, hidden))
+
+            def forward(self, h: torch.Tensor) -> torch.Tensor:
+                return F.linear(self.hidden_proj(h), self.fixed_selector)
+
+        # 1) Direct module whose output dim != expert_count is rejected.
+        assert heal._resolve_router_projection("layers.0.router", nn.Linear(16, 16), expert_count=4) is None
+        assert heal._resolve_router_projection("layers.0.router", nn.Linear(16, 4), expert_count=4) is not None
+
+        # 2) Container router with only an unrelated 16x16 projection when expert_count=4 -> None
+        #    (both under a known attr name and an arbitrary child name).
+        unmatched_named = nn.Module()
+        unmatched_named.proj = nn.Linear(16, 16)
+        assert heal._resolve_router_projection("layers.0.router", unmatched_named, expert_count=4) is None
+
+        unmatched_other = nn.Module()
+        unmatched_other.hidden_proj = nn.Linear(16, 16)
+        assert heal._resolve_router_projection("layers.0.router", unmatched_other, expert_count=4) is None
+
+        # 3) Ambiguous multi-child fallback returns None; narrows only to a single unambiguous nn.Linear.
+        ambig_linear = nn.Module()
+        ambig_linear.head_a = nn.Linear(16, 4)
+        ambig_linear.head_b = nn.Linear(16, 4)
+        assert heal._resolve_router_projection("layers.0.router", ambig_linear, expert_count=4) is None
+        assert heal._resolve_router_projection("layers.0.router", ambig_linear, expert_count=None) is None
+
+        ambig_custom = nn.Module()
+        ambig_custom.head_a = _Custom2DProj(16, 4)
+        ambig_custom.head_b = _Custom2DProj(16, 4)
+        assert heal._resolve_router_projection("layers.0.router", ambig_custom, expert_count=4) is None
+
+        single_linear_disambig = nn.Module()
+        single_linear_disambig.aux = _Custom2DProj(16, 4)
+        single_linear_disambig.score_head = nn.Linear(16, 4)
+        resolved = heal._resolve_router_projection("layers.0.router", single_linear_disambig, expert_count=4)
+        assert resolved is not None and resolved[0] == "layers.0.router.score_head"
+
+        # 4) End-to-end: train_router_kd(..., nullspace_preprocess=True, zero_sum_constraint=True) with
+        #    `config.num_experts=4` must skip the unmatched container router and NOT alter its 16x16 child.
+        torch.manual_seed(1513)
+        teacher = _ToyMoELM(vocab_size=32, hidden=16, intermediate=24, num_experts=4, gate_styles=("mlp", "router"))
+        teacher.config = types.SimpleNamespace(num_experts=4)
+        unmatched_wrapper = _UnmatchedProjWrapper(hidden=16, num_experts=4)
+        with torch.no_grad():
+            # Large non-zero column mean so zero-sum projection would visibly destroy hidden_proj.weight.
+            unmatched_wrapper.hidden_proj.weight.add_(3.0)
+        teacher.model.layers[1].router.proj = unmatched_wrapper
+        assert heal._resolve_router_projection("model.layers.1.router", teacher.model.layers[1].router, expert_count=4) is None
+
+        student = copy.deepcopy(teacher)
+        orig_hidden_w = student.model.layers[1].router.proj.hidden_proj.weight.detach().clone()
+        assert orig_hidden_w.mean(dim=0).abs().max().item() > 1.0
+
+        tok = _ToyWordTokenizer(vocab_size=32)
+        pairs = [{"prompt": "capital of france", "target": "paris sits on the seine river"}]
+        terminator, _ = heal.response_terminator(tok, teacher)
+        tokenized = [heal.training_sequences(tok, [p], terminator) for p in pairs]
+        cache = heal.cache_teacher_topk_logits(teacher, tokenized, top_k=16, chunk_size=4)
+
+        rec = heal.train_router_kd(
+            student,
+            tok,
+            pairs,
+            cache,
+            lr=1e-12,
+            steps=1,
+            batch_size=1,
+            seed=0,
+            nullspace_preprocess=True,
+            zero_sum_constraint=True,
+        )
+        assert rec["trained"] is True
+        mods_meta = rec["nullspace_preprocessing"]["modules"]
+        assert "model.layers.0.mlp.gate" in mods_meta
+        assert "model.layers.1.router" not in mods_meta
+        assert torch.allclose(student.model.layers[1].router.proj.hidden_proj.weight.detach(), orig_hidden_w, atol=1e-6)
+        assert student.model.layers[1].router.proj.hidden_proj.weight.mean(dim=0).abs().max().item() > 1.0
+
 
 class TestMoeResidentLoraTargets:
     def _build_rich_moe(self) -> nn.Module:
@@ -548,3 +776,46 @@ class TestMoeResidentLoraTargets:
 
         with pytest.raises(ValueError, match="cannot specify both"):
             heal.train_lora(model, tok, pairs, target_modules=["q_proj"], moe_resident=True)
+
+    def test_excludes_vlm_vision_and_audio_tower_attention(self):
+        """Issue #1513 (Defect 6c): `moe_resident_lora_targets` scopes to `text_decoder_layers` on VLMs
+        (excluding `visual.*`, `vision_tower.*`, `audio_tower.*`) and still excludes non-text modality
+        prefixes on synthetic models without standard decoder layer paths."""
+        vlm = nn.Module()
+        vlm.model = nn.Module()
+        vlm.model.language_model = nn.Module()
+        vlm.model.language_model.layers = nn.ModuleList([_ToyMoEBlock(16, 24, 2, gate_style="mlp")])
+        # Vision & audio towers carrying attention modules that must NOT become LoRA targets.
+        vlm.model.visual = nn.Module()
+        vis_blk = nn.Module()
+        vis_blk.attn = _ToyAttention(16)
+        vlm.model.visual.blocks = nn.ModuleList([vis_blk])
+        vlm.model.vision_tower = nn.Module()
+        vt_layer = nn.Module()
+        vt_layer.self_attn = _ToyAttention(16)
+        vlm.model.vision_tower.layers = nn.ModuleList([vt_layer])
+        vlm.model.audio_tower = nn.Module()
+        at_layer = nn.Module()
+        at_layer.self_attn = _ToyAttention(16)
+        vlm.model.audio_tower.layers = nn.ModuleList([at_layer])
+
+        targets = heal.moe_resident_lora_targets(vlm)
+        assert "model.language_model.layers.0.self_attn.q_proj" in targets
+        assert "model.language_model.layers.0.mlp.shared_expert.down_proj" in targets
+        assert not any("visual" in t or "vision_tower" in t or "audio_tower" in t for t in targets)
+
+        # Fallback path on synthetic model without standard TEXT_DECODER_PATHS still excludes vision/audio.
+        synth = nn.Module()
+        blk = nn.Module()
+        blk.self_attn = _ToyAttention(16)
+        synth.blocks = nn.ModuleList([blk])
+        synth.visual = nn.Module()
+        synth.visual.attn = _ToyAttention(16)
+        synth.vision_model = nn.Module()
+        synth.vision_model.self_attn = _ToyAttention(16)
+        synth.audio_tower = nn.Module()
+        synth.audio_tower.self_attn = _ToyAttention(16)
+
+        synth_targets = heal.moe_resident_lora_targets(synth)
+        assert "blocks.0.self_attn.q_proj" in synth_targets
+        assert not any("visual" in t or "vision_model" in t or "audio_tower" in t for t in synth_targets)

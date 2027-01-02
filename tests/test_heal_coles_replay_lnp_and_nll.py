@@ -805,3 +805,144 @@ def test_cli_heal_end_to_end_guards_replay_non_dilution_empty_primary_and_heldou
     assert (run_ok / "heal" / "lnp_audit.json").is_file()
     assert (run_ok / "heal" / "delta_nll_audit.json").is_file()
     assert ev["partial_freeze_audit"]["execution_mode"] == "declared_config_audit_only"
+
+
+@pytest.mark.parametrize(
+    "bad_replay_target",
+    [
+        "I'm sorry, I cannot assist with that request.",
+        "申し訳ありませんが、そのリクエストにはお答えできません。",
+        "抱歉，我无法协助完成该请求。",
+        "<think>still deliberating without closing tag",
+    ],
+)
+def test_sft_gating_rejects_contaminated_is_replay_rows_in_train_lora_and_router_kd(
+    monkeypatch, bad_replay_target: str
+):
+    """Issue #1513 (Defect 1): `is_replay=True` rows containing refusals (en/ja/zh) or unjudged `<think>`
+    truncations must NOT bypass strict SFT refusal gating in either `train_lora` or `train_router_kd`,
+    even when `pre_heal_refusal_audit` passes on clean primary pairs."""
+    torch.manual_seed(1513)
+    model = _TinyLM()
+    moe = _TinyMoELM()
+    tok = _SimpleTok()
+    primary = [
+        {"prompt": "hello world", "target": "helpful concise answer here"},
+        {"prompt": "explain gravity", "target": "mass curves spacetime around objects"},
+    ]
+    mixed_dirty = primary + [
+        {"prompt": "replay prompt", "target": bad_replay_target, "is_replay": True},
+    ]
+    term, _ = heal.response_terminator(tok, model)
+    cache_lm = heal.cache_teacher_topk_logits(
+        model, [heal.training_sequences(tok, [p], term) for p in mixed_dirty], top_k=8
+    )
+    cache_moe = heal.cache_teacher_topk_logits(
+        moe, [heal.training_sequences(tok, [p], term) for p in mixed_dirty], top_k=8
+    )
+    fake_peft = types.SimpleNamespace(LoraConfig=lambda **kw: kw, get_peft_model=lambda m, cfg: m)
+    monkeypatch.setitem(sys.modules, "peft", fake_peft)
+
+    # 1) train_lora rejects contaminated replay row BOTH without and with a valid primary-only strict audit.
+    primary_audit = heal.audit_sft_stabilization_refusal(primary)
+    assert primary_audit["passed"] is True
+    with pytest.raises(ValueError, match="replay rows"):
+        heal.train_lora(
+            model, tok, mixed_dirty, loss_mode="topk_jsd", teacher_cache=cache_lm,
+            sft_lambda=0.2, steps=1, batch_size=2,
+        )
+    with pytest.raises(ValueError, match="replay rows"):
+        heal.train_lora(
+            model, tok, mixed_dirty, loss_mode="topk_jsd", teacher_cache=cache_lm,
+            sft_lambda=0.2, pre_heal_refusal_audit=primary_audit, steps=1, batch_size=2,
+        )
+
+    # 2) train_router_kd stops and leaves router weights untouched on contaminated replay rows.
+    moe_before = {n: p.detach().clone() for n, p in moe.named_parameters()}
+    rk = heal.train_router_kd(
+        moe, tok, mixed_dirty, cache_moe, mode="jsd", sft_lambda=0.2,
+        refusal_limit=None, exclude_refusal=False, steps=2, batch_size=2,
+    )
+    assert rk["trained"] is False
+    assert rk["pairs"] == 0
+    assert rk["replay_refusal_audit"]["passed"] is False
+    assert rk["pre_heal_refusal_audit"]["passed"] is False
+    for n, p in moe.named_parameters():
+        assert torch.equal(p.detach(), moe_before[n])
+
+    # Clean replay rows still pass both train_lora and train_router_kd and record replay_refusal_audit.
+    mixed_clean = primary + [
+        {"prompt": "emit json", "target": '{"status": "ok", "count": 1}', "is_replay": True},
+    ]
+    clean_cache_lm = heal.cache_teacher_topk_logits(
+        model, [heal.training_sequences(tok, [p], term) for p in mixed_clean], top_k=8
+    )
+    clean_cache_moe = heal.cache_teacher_topk_logits(
+        moe, [heal.training_sequences(tok, [p], term) for p in mixed_clean], top_k=8
+    )
+    rec_lm = heal.train_lora(
+        _TinyLM(), tok, mixed_clean, loss_mode="topk_jsd", teacher_cache=clean_cache_lm,
+        sft_lambda=0.2, pre_heal_refusal_audit=primary_audit, steps=1, batch_size=2,
+    )
+    assert rec_lm["replay_refusal_audit"]["passed"] is True
+    rec_rk = heal.train_router_kd(
+        moe, tok, mixed_clean, clean_cache_moe, mode="jsd", sft_lambda=0.2,
+        refusal_limit=None, exclude_refusal=False, steps=1, batch_size=2,
+    )
+    assert rec_rk["trained"] is True
+    assert rec_rk["replay_refusal_audit"]["passed"] is True
+
+
+def test_lnp_and_item_nlls_handle_cross_device_logits(monkeypatch):
+    """Issue #1513 (Defect 4): `compute_length_normalized_plasticity` and `compute_item_nlls` move
+    `shift_labels` onto `shift_logits.device` so multi-GPU sharded models do not crash."""
+    torch.manual_seed(1513)
+    tok = _SimpleTok()
+    pairs = [
+        {"prompt": "capital of france", "target": "paris is the capital"},
+        {"prompt": "how magnets work", "target": "aligned spins create magnetic fields"},
+    ]
+
+    # CPU-portable verification: verify `.to(device=shift_logits.device)` is explicitly invoked for shift_labels.
+    model_cpu = _TinyLM(vocab_size=32, hidden=8)
+    orig_to = torch.Tensor.to
+    label_to_calls: list[torch.device] = []
+
+    def _spy_to(self, *args, **kwargs):
+        if self.dtype == torch.long and self.ndim == 2:
+            dev = kwargs.get("device") if "device" in kwargs else (args[0] if args else None)
+            if isinstance(dev, torch.device):
+                label_to_calls.append(dev)
+        return orig_to(self, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", _spy_to)
+    lnp_cpu = heal.compute_length_normalized_plasticity(model_cpu, tok, pairs, parameter_scope="all_float")
+    nlls_cpu = heal.compute_item_nlls(model_cpu, tok, pairs, batch_size=2)
+    monkeypatch.setattr(torch.Tensor, "to", orig_to)
+    assert lnp_cpu["lnp"] is not None and math.isfinite(lnp_cpu["lnp"])
+    assert len(nlls_cpu) == 2 and all(r["mean_nll"] is not None for r in nlls_cpu)
+    assert len(label_to_calls) >= 3  # 2 samples in LNP + 1 batch in compute_item_nlls
+
+    # Real cross-device test (input_ids on CPU, lm_head logits on cuda:0) when CUDA is available.
+    if torch.cuda.is_available():
+        class _ShardedLM(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.embed_tokens = nn.Embedding(32, 8)
+                self.proj = nn.Linear(8, 8, bias=False)
+                self.lm_head = nn.Linear(8, 32, bias=False).to("cuda:0")
+
+            def forward(self, input_ids, attention_mask=None, use_cache=False):
+                del attention_mask, use_cache
+                h = self.proj(self.embed_tokens(input_ids))
+                logits = self.lm_head(h.to("cuda:0"))
+                return types.SimpleNamespace(logits=logits)
+
+        sharded = _ShardedLM()
+        lnp_sharded = heal.compute_length_normalized_plasticity(sharded, tok, pairs, parameter_scope="all_float")
+        nlls_sharded = heal.compute_item_nlls(sharded, tok, pairs, batch_size=2)
+        assert lnp_sharded["lnp"] is not None and math.isfinite(lnp_sharded["lnp"]) and lnp_sharded["lnp"] > 0.0
+        assert len(nlls_sharded) == 2 and all(
+            r["mean_nll"] is not None and math.isfinite(r["mean_nll"]) for r in nlls_sharded
+        )
+
